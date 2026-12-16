@@ -8,6 +8,45 @@ from torch.distributed import ProcessGroup
 
 from torchturbo.runtime import get_device_runtime
 
+
+def _profile_kda_backward(
+    module: nn.Module, hidden_states: torch.Tensor, output: torch.Tensor
+) -> None:
+    # Module backward hooks omit keyword inputs such as hidden_states.
+    backward = torch.profiler.record_function(f"kda_backward_layer_{module.layer_idx}")
+
+    def end_backward(grad: torch.Tensor) -> None:
+        if torch.autograd._is_checkpoint_valid():
+            backward.__exit__(None, None, None)
+
+    params = []
+    if hidden_states.requires_grad:
+        hidden_states.register_hook(end_backward)
+    else:
+        # With a frozen upstream, the last trainable parameter gradient
+        # marks the boundary. Install hooks only if backward actually runs.
+        params = [p for p in module.parameters() if p.requires_grad]
+
+    def start_backward(grad: torch.Tensor) -> None:
+        # Only full backward guarantees both boundaries. autograd.grad and
+        # backward(inputs=...) can prune the input or target leaf parameters
+        # that register_multi_grad_hook cannot track.
+        if not torch.autograd._is_checkpoint_valid():
+            return
+        if params:
+
+            def finish_parameters(grads: list[torch.Tensor | None]) -> None:
+                handle.remove()
+                backward.__exit__(None, None, None)
+
+            handle = torch.autograd.graph.register_multi_grad_hook(
+                params, finish_parameters
+            )
+        backward.__enter__()
+
+    output.register_hook(start_backward)
+
+
 def patch_rms_norm(norm_cls: type[nn.Module]) -> None:
     """Route the supplied RMSNorm class through the device operator dispatcher."""
     from torchturbo.ops import ops
@@ -83,21 +122,15 @@ def patch_kda_forward(
             residual_in_fp32=residual_in_fp32,
         )
 
-    def sp_forward(
+    def kda_forward(
         self: nn.Module,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor | None = None,
-        past_key_value: Any = None,
-        **kwargs: Any,
+        cu_seqlens: torch.Tensor | None,
     ) -> tuple[torch.Tensor, None, None]:
-        assert past_key_value is None, "KDA training does not accept a KV cache."
-        assert self.mode == "chunk", "Only chunk mode is supported in training."
-
         # Global packed boundaries ride with the forward kwargs; the a2a
         # gathers below rebuild the full sequence on each rank. Convolutions
         # consume cached metadata with the padded tail as a final sequence.
         batch_size, q_len, _ = hidden_states.shape
-        cu_seqlens = kwargs.get("cu_seqlens")
         packed_params = get_packed_params(cu_seqlens, q_len * sp_size)
         if packed_params is not None:
             cu_seqlens = packed_params.cu_seqlens
@@ -247,5 +280,31 @@ def patch_kda_forward(
         o = self.o_norm(o, g)
         o = self.o_proj(o.flatten(-2))
         return o, None, None
+
+    def sp_forward(
+        self: nn.Module,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        past_key_value: Any = None,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, None, None]:
+        assert past_key_value is None, "KDA training does not accept a KV cache."
+        assert self.mode == "chunk", "Only chunk mode is supported in training."
+
+        cu_seqlens = kwargs.get("cu_seqlens")
+        if not torch.autograd._profiler_enabled():
+            return kda_forward(self, hidden_states, cu_seqlens)
+
+        with torch.profiler.record_function(f"kda_forward_layer_{self.layer_idx}"):
+            # A private view isolates this call's gradient from other consumers
+            # of hidden_states, including other uses of the same layer.
+            if torch.is_grad_enabled() and hidden_states.requires_grad:
+                hidden_states = hidden_states.view_as(hidden_states)
+            result = kda_forward(self, hidden_states, cu_seqlens)
+
+        output = result[0]
+        if output.requires_grad:
+            _profile_kda_backward(self, hidden_states, output)
+        return result
 
     attention_cls.forward = sp_forward

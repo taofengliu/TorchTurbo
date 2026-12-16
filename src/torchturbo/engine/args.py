@@ -665,7 +665,7 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         cli_name="--tt_profiling",
         type=string_to_bool,
         metavar="BOOL",
-        help="Enable NPU/CUDA profiling for the second step. "
+        help="Profile the 12th optimizer step on NPU/CUDA (skip 1, warm up 10). "
         "Outputs to {output_dir}/profiling/. "
         "Accepts --tt_profiling, ... true, or ... false.",
     ),
