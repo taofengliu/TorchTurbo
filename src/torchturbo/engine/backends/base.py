@@ -211,7 +211,11 @@ class BaseBackend(ABC):
 
     @abstractmethod
     def get_parallel_context(self) -> dict[str, Any]:
-        """Return parallel-context dict of EP/SP/DP info.
+        """Return the parallel context passed to ``TurboModel.on_parallelized``.
+
+        The dict holds the ``"dp"``, ``"sp"`` and ``"ep"`` info of the
+        ``get_*_info`` methods and ``"activation_checkpointing"``, the
+        engine's :class:`~torchturbo.engine.config.ActivationCheckpointingConfig`.
 
         Override in subclass for distributed backends.
         """

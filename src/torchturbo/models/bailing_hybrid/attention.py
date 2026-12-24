@@ -139,7 +139,6 @@ class _KDAStages:
         self.staged_backward = staged_backward
         self.use_gradient_edges = use_gradient_edges
         self.boundaries: dict[str, _KDARoot] = {}
-        self.events: dict[str, Any] = {}
 
     def _exchange(self, exchange: Any, tensor: torch.Tensor) -> torch.Tensor:
         return exchange(
@@ -192,7 +191,7 @@ class _KDAStages:
         tensor does. Without sequence parallelism there is no staged
         backward, so the tensor stays in the graph of its producer.
         """
-        if self.sp_size == 1 or not self.staged_backward:
+        if not self.staged_backward:
             return tensor
         leaf_name = f"{name}_cut"
         if not tensor.requires_grad:
@@ -218,16 +217,17 @@ class _KDAStages:
         # gathered it, so their inverses differ.
         exchange = self.gather_heads if name != "o" else self.gather_sequence
         grad = self._exchange(exchange, grad)
-        event = self.grad_events[name]
-        event.record(self.a2a_stream)
-        self.events[name] = event
+        self.grad_events[name].record(self.a2a_stream)
         return grad
 
-    def wait_grad(self, name: str) -> None:
-        """Let the compute stream wait for the gradient exchange of the same name."""
-        event = self.events.get(name)
-        if event is not None:
-            get_device_runtime().current_stream().wait_event(event)
+    def wait_grad(self, name: str, grad: torch.Tensor | None) -> None:
+        """Let the compute stream wait for the gradient exchange of the same name.
+
+        A gradient that stayed ``None`` was not exchanged, so there is
+        nothing to wait for.
+        """
+        if grad is not None:
+            get_device_runtime().current_stream().wait_event(self.grad_events[name])
 
 
 def patch_kda_forward(
@@ -242,15 +242,19 @@ def patch_kda_forward(
     The wrapped forward receives global packed boundaries as the
     ``cu_seqlens`` keyword; convolutions and KDA share them while their
     parameters are sliced by head for sequence parallelism. With sequence
-    parallelism all exchanges share one side stream: each QKV gather
-    launches right after its projection and records an event on that
-    stream, so its convolution waits only on that gather and overlaps the
-    exchanges still in flight. With reentrant or disabled activation
-    checkpointing, a training forward under sequence parallelism runs
-    through :class:`_KDASequenceParallel`, whose backward exchanges each
-    gradient on the same side stream as soon as the gradient exists. When
-    the engine uses non-reentrant checkpointing, exchanges instead remain
-    in the autograd graph so each checkpoint recomputes only once.
+    parallelism and a batch size of one, all exchanges share one side
+    stream: each QKV gather launches right after its projection and records
+    an event on that stream, so its convolution waits only on that gather
+    and overlaps the exchanges still in flight. A larger batch runs every
+    exchange on the compute stream, in step with the computation.
+
+    With reentrant or disabled activation checkpointing, a training forward
+    under sequence parallelism runs through :class:`_KDASequenceParallel`,
+    whose backward exchanges each gradient on the same side stream as soon
+    as the gradient exists. When the engine uses non-reentrant
+    checkpointing, exchanges instead stay in the autograd graph: every stage
+    of the staged backward is a separate autograd call, and each of them
+    would recompute the checkpointed module once more.
     """
     from fla.modules.fused_norm_gate import rms_norm_gated
 
@@ -261,7 +265,9 @@ def patch_kda_forward(
     from torchturbo.ops import ops
     from torchturbo.ops.packed_params import get_packed_params
 
-    staged_backward = (
+    # Stages exist only under sequence parallelism, where every exchange
+    # cuts the autograd graph.
+    staged_backward = sp_size > 1 and (
         activation_checkpointing is None
         or not activation_checkpointing.enabled
         or activation_checkpointing.use_reentrant
@@ -484,7 +490,7 @@ def patch_kda_forward(
         # of the Function: a parameter added to a projection later, such as a
         # LoRA weight, receives its gradient as well. Plain checkpoint mode
         # and forwards without gradients keep the exchanges in the graph.
-        if staged_backward and sp_size > 1 and torch.is_grad_enabled():
+        if staged_backward and torch.is_grad_enabled():
             o = _KDASequenceParallel.apply(
                 self, run_kda, make_stages(), cu_seqlens, packed_params,
                 hidden_states, *self.parameters(),
@@ -520,8 +526,9 @@ class _KDASequenceParallel(torch.autograd.Function):
     with gradients enabled. The returned output shares its version counter
     with the saved output, so modifying either in place before the backward
     raises like modifying a saved tensor. A parameter's ``register_hook``
-    runs once for each recorded stage that uses it and once when the outer
-    graph accumulates the returned gradient.
+    runs once for each recorded stage that uses it and once more when the
+    outer graph accumulates the returned gradient, so a hook that changes
+    the gradient changes it once per stage.
     """
 
     @staticmethod
@@ -605,11 +612,16 @@ class _KDASequenceParallel(torch.autograd.Function):
             (grad_output,),
             (boundaries.o_exchanged, boundaries.gate_cut),
         )
+        # Each gradient is released once the side stream or the stage below
+        # has consumed it, so its buffer is reused while exchanges are still
+        # in flight.
         grad_o = stages.exchange_grad("o", grad_o_local)
+        del grad_o_local
         differentiate((boundaries.gate,), (grad_gate,))
+        del grad_gate
 
         # Recurrent KDA starts once its exchanged output gradient arrives.
-        stages.wait_grad("o")
+        stages.wait_grad("o", grad_o)
         grad_q_conv, grad_k_conv, grad_v_conv, grad_g, grad_beta = differentiate(
             (boundaries.o,),
             (grad_o,),
@@ -621,6 +633,7 @@ class _KDASequenceParallel(torch.autograd.Function):
                 boundaries.beta_exchanged,
             ),
         )
+        del grad_o
 
         # The gate gradients leave before the convolution backward, which
         # runs under them.
@@ -635,20 +648,24 @@ class _KDASequenceParallel(torch.autograd.Function):
                 boundaries.v_exchanged,
             ),
         )
+        del grad_q_conv, grad_k_conv, grad_v_conv
         # The convolution input gradients leave as soon as they exist.
         grad_q = stages.exchange_grad("q", grad_q)
         grad_k = stages.exchange_grad("k", grad_k)
         grad_v = stages.exchange_grad("v", grad_v)
 
         # Input-side projections. Each waits only for its own exchange.
-        stages.wait_grad("g")
-        stages.wait_grad("beta")
+        stages.wait_grad("g", grad_g)
+        stages.wait_grad("beta", grad_beta)
         differentiate((boundaries.g, boundaries.beta), (grad_g, grad_beta))
-        stages.wait_grad("q")
+        del grad_g, grad_beta
+        stages.wait_grad("q", grad_q)
         differentiate((boundaries.q,), (grad_q,))
-        stages.wait_grad("k")
+        del grad_q
+        stages.wait_grad("k", grad_k)
         differentiate((boundaries.k,), (grad_k,))
-        stages.wait_grad("v")
+        del grad_k
+        stages.wait_grad("v", grad_v)
         differentiate((boundaries.v,), (grad_v,))
 
         return (None, None, None, None, None, *accumulated)

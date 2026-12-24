@@ -2,13 +2,17 @@
 
 import fnmatch
 import gc
+import os
 import random
 import sys
 import weakref
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
@@ -390,14 +394,17 @@ def _install_overlapped_kda(
         def forward(self, x):
             return LoggedOp.apply(self.op_name, F.linear, x, self.weight)
 
+    def stream_name(stream):
+        return "a2a" if stream is not None else "compute"
+
     def gather_sequence(x, seq_dim, head_dim, sp_group, sp_size, a2a_stream=None, **_):
         if log is not None:
-            log.append("exch:gather_sequence")
+            log.append(f"exch:gather_sequence@{stream_name(a2a_stream)}")
         return _block_exchange(x, sp_size, to_gathered=True)
 
     def gather_heads(x, seq_dim, head_dim, sp_group, sp_size, a2a_stream=None, **_):
         if log is not None:
-            log.append("exch:gather_heads")
+            log.append(f"exch:gather_heads@{stream_name(a2a_stream)}")
         return _block_exchange(x, sp_size, to_gathered=False)
 
     causal_conv1d = TorchCausalConv1d()
@@ -461,7 +468,7 @@ def _install_overlapped_kda(
 
         def record(stream):
             if log is not None:
-                log.append(f"record:event{index}")
+                log.append(f"record:event{index}@{stream_name(stream)}")
 
         return SimpleNamespace(name=f"event{index}", record=record)
 
@@ -662,9 +669,19 @@ def test_kda_sp_backward_overlaps_grad_exchanges_with_compute(monkeypatch, no_kd
     else:
         gate_out = ["bwd:g_b_proj", "bwd:g_a_proj"]
         gate_in = ["bwd:b_proj", "bwd:f_b_proj", "bwd:f_a_proj"]
-    # The backward records one event per gradient exchange, in the order it
-    # sends them: the output first, then the gate, beta, q, k and v.
-    recorded = [entry.split(":")[1] for entry in backward if entry.startswith("record:")]
+    # The backward sends one exchange per boundary gradient, in the order
+    # output, gate, beta, q, k and v, and records one event behind each.
+    sent = [entry for entry in backward if entry.startswith(("exch:", "record:"))]
+    # Each exchange, and the event that marks it complete, belongs to the
+    # side stream. An exchange on the compute stream serializes with the
+    # gradient kernels, and an event recorded there lets the compute stream
+    # wait for a signal that the exchange never gives.
+    assert [entry.rsplit("@", 1)[1] for entry in sent] == ["a2a"] * 12
+    recorded = [
+        entry.split(":")[1].split("@")[0]
+        for entry in backward
+        if entry.startswith("record:")
+    ]
     assert len(recorded) == 6
     output_event, gate_event, beta_event, q_event, k_event, v_event = recorded
     assert backward.count("bwd:o_proj") == 1
@@ -672,16 +689,16 @@ def test_kda_sp_backward_overlaps_grad_exchanges_with_compute(monkeypatch, no_kd
         backward,
         [
             ["bwd:o_proj"],
-            ["exch:gather_sequence", f"record:{output_event}"],
+            ["exch:gather_sequence@a2a", f"record:{output_event}@a2a"],
             gate_out,
             [f"wait:{output_event}"],
             ["bwd:kda"],
-            ["exch:gather_heads", f"record:{gate_event}"],
-            ["exch:gather_heads", f"record:{beta_event}"],
+            [f"exch:gather_heads@a2a", f"record:{gate_event}@a2a"],
+            [f"exch:gather_heads@a2a", f"record:{beta_event}@a2a"],
             ["bwd:conv"] * 3,
-            ["exch:gather_heads", f"record:{q_event}"],
-            ["exch:gather_heads", f"record:{k_event}"],
-            ["exch:gather_heads", f"record:{v_event}"],
+            [f"exch:gather_heads@a2a", f"record:{q_event}@a2a"],
+            [f"exch:gather_heads@a2a", f"record:{k_event}@a2a"],
+            [f"exch:gather_heads@a2a", f"record:{v_event}@a2a"],
             {f"wait:{gate_event}", f"wait:{beta_event}"},
             set(gate_in),
             [f"wait:{q_event}"],
@@ -909,6 +926,10 @@ def test_kda_sp_backward_matches_engine_activation_checkpointing(
 
     assert forward_count == 1 + enabled
     if enabled and not use_reentrant:
+        # A stage of the staged backward is an autograd call of its own,
+        # and each one unpacks the saved tensors of the checkpoint, which
+        # recomputes the whole module again. Plain exchanges keep the
+        # backward to the single recompute counted above.
         assert staged_grad_count == 0
     else:
         assert staged_grad_count > 0
@@ -1224,6 +1245,55 @@ def test_kda_sp_without_checkpoint_releases_local_projection_root_lifetime(
     _assert_same_gradients(actual, expected)
 
 
+def test_kda_sp_backward_releases_consumed_gradients(monkeypatch):
+    """A gradient is free once the stage that consumes it has run.
+
+    The saved boundaries stay alive until the backward returns. The
+    gradients computed in between must not join them: each one is handed to
+    the side stream or to the stage below, so its memory serves the stages
+    still to run.
+    """
+    leaf_gradients = []
+    sent_gradients = {}
+    alive = {}
+    original_stage_grad = attention._stage_grad
+
+    def tracked_stage_grad(roots, grad_outputs, inputs):
+        grads = original_stage_grad(roots, grad_outputs, inputs)
+        # inputs = (hidden, *leaves, *parameters), in that order.
+        for grad, tensor in zip(grads[1:], inputs[1:]):
+            if grad is not None and not isinstance(tensor, nn.Parameter):
+                leaf_gradients.append(weakref.ref(grad))
+        return grads
+
+    class Tracked(attention._KDAStages):
+        def exchange_grad(self, name, grad):
+            grad = super().exchange_grad(name, grad)
+            if grad is not None:
+                sent_gradients[name] = weakref.ref(grad)
+            return grad
+
+        def wait_grad(self, name, grad):
+            if name == "v":
+                # Every stage but the last projection has run. The gradient
+                # it waits for is its own, so the others must all be free.
+                alive["stages"] = _live(leaf_gradients)
+                alive["sent"] = _live(
+                    [sent_gradients[name] for name in ("o", "g", "beta", "q", "k")]
+                )
+            return super().wait_grad(name, grad)
+
+    monkeypatch.setattr(attention, "_stage_grad", tracked_stage_grad)
+    monkeypatch.setattr(attention, "_KDAStages", Tracked)
+    module = _kda_layer(monkeypatch, no_kda_lora=True)
+    hidden, _ = _kda_inputs(module)
+    module(hidden, cu_seqlens=torch.tensor(CU_SEQLENS, dtype=torch.int32))[0].sum().backward()
+
+    assert alive == {"stages": 0, "sent": 0}
+    assert _live(leaf_gradients) == 0
+    assert _live(list(sent_gradients.values())) == 0
+
+
 def test_kda_sp_output_inplace_change_fails_backward(monkeypatch):
     """The returned output keeps the saved-tensor version check."""
     module = _kda_layer(monkeypatch, no_kda_lora=False)
@@ -1235,3 +1305,105 @@ def test_kda_sp_output_inplace_change_fails_backward(monkeypatch):
 
     with pytest.raises(RuntimeError, match="inplace operation"):
         output.sum().backward()
+
+
+class _NoDeviceEvents:
+    """Device runtime of a process without side streams and events.
+
+    Exchanges run in step with the computation: nothing waits on anything.
+    """
+
+    def current_stream(self):
+        return self
+
+    def new_stream(self, priority=0):
+        # Without a side stream an exchange runs on the stream of its caller.
+        return None
+
+    def new_event(self):
+        return self
+
+    def record(self, stream):
+        return None
+
+    def wait_event(self, event):
+        return None
+
+    def wait_stream(self, stream):
+        return None
+
+
+def _gradients_across_real_exchanges(rank, sp_group, checkpointing):
+    """Gradients of one KDA layer whose exchanges are real all-to-all collectives.
+
+    The other tests replace each exchange with a single-process map. Here
+    both ranks build the same layer and feed it their own shard of the
+    hidden states, so the backward exchanges gradients through gloo.
+    """
+    from torchturbo.models.modules.attention.ulysses import ulysses as ulysses
+
+    with pytest.MonkeyPatch.context() as patch:
+        real_exchanges = (
+            ulysses.gather_seq_scatter_heads,
+            ulysses.gather_heads_scatter_seq,
+        )
+        linear = _install_overlapped_kda(
+            patch,
+            [],
+            sp_size=2,
+            activation_checkpointing=checkpointing,
+            plain_ops=True,
+        )
+        patch.setattr(ulysses, "gather_seq_scatter_heads", real_exchanges[0])
+        patch.setattr(ulysses, "gather_heads_scatter_seq", real_exchanges[1])
+        patch.setattr(
+            attention, "get_device_runtime", lambda: _NoDeviceEvents()
+        )
+        attention.patch_kda_forward(
+            _TrainableKDA, sp_group, 2, rank, activation_checkpointing=checkpointing
+        )
+        torch.manual_seed(0)
+        module = _make_trainable_kda(True, linear)
+        torch.manual_seed(10 + rank)
+        hidden_values = torch.randn(1, 2, HIDDEN_SIZE, dtype=torch.float64)
+        return _gradients(module, hidden_values, True)
+
+
+def _run_kda_across_ranks(rank, init_file):
+    torch.set_num_threads(1)
+    os.environ.setdefault(
+        "GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo",
+    )
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        sp_group = dist.new_group(ranks=[0, 1])
+        staged = _gradients_across_real_exchanges(
+            rank, sp_group, ActivationCheckpointingConfig(enabled=False)
+        )
+        plain = _gradients_across_real_exchanges(
+            rank,
+            sp_group,
+            ActivationCheckpointingConfig(enabled=True, use_reentrant=False),
+        )
+        _assert_same_gradients(staged, plain)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not (dist.is_available() and dist.is_gloo_available()),
+    reason="requires torch.distributed with Gloo support",
+)
+def test_kda_sp_staged_backward_matches_plain_autograd_across_ranks(tmp_path):
+    mp.spawn(
+        _run_kda_across_ranks,
+        args=(str(tmp_path / "kda-exchanges"),),
+        nprocs=2,
+        join=True,
+    )
