@@ -832,7 +832,7 @@ def test_sp_slices_after_media_fusion_and_global_mtp_shift(monkeypatch):
         lambda tensor, dim, **kwargs: tensor.narrow(dim, 0, 3),
     )
     monkeypatch.setattr(model, "register_sp_attention_interface", lambda *args: None)
-    monkeypatch.setattr(wrapper, "patch_kda_forward", lambda *args: None)
+    monkeypatch.setattr(wrapper, "patch_kda_forward", lambda *args, **kwargs: None)
     monkeypatch.setattr(wrapper, "patch_rms_norm", lambda *args: None)
     monkeypatch.setattr(BailingMoeV3VLModel, "_forward_text", capture)
     model.config.text_config._attn_implementation = "flash_attention_2"
@@ -840,7 +840,7 @@ def test_sp_slices_after_media_fusion_and_global_mtp_shift(monkeypatch):
     ulysses.patch_forward_for_sp_input_slicing(
         model.get_sequence_parallel_input_slicing_spec(), **sp_info
     )
-    model.on_parallelized({"sp": sp_info})
+    model.on_parallelized({"sp": sp_info, "activation_checkpointing": None})
     output = model(input_ids=ids, pixel_values=pixels, image_grid_thw=grid)
     assert output.logits.shape == (1, 3, 64)
     # No mask is rebuilt; global cu boundaries ride through to the layers.
@@ -1232,7 +1232,9 @@ def test_on_parallelized_switches_text_but_leaves_vision_alone(
     patched = []
     monkeypatch.setattr(wrapper, "patch_rms_norm", lambda *args: None)
     monkeypatch.setattr(
-        wrapper, "patch_kda_forward", lambda *args: patched.append(args)
+        wrapper,
+        "patch_kda_forward",
+        lambda *args, **kwargs: patched.append((args, kwargs)),
     )
     registered = []
 
@@ -1245,9 +1247,18 @@ def test_on_parallelized_switches_text_but_leaves_vision_alone(
         model, "register_sp_attention_interface", register_sp_attention_interface
     )
     model.config.vision_config._attn_implementation = attn_implementation
-    model.on_parallelized({"sp": {"sp_group": None, "sp_size": 1, "sp_rank": 0}})
+    checkpointing = object()
+    model.on_parallelized({
+        "sp": {"sp_group": None, "sp_size": 1, "sp_rank": 0},
+        "activation_checkpointing": checkpointing,
+    })
 
-    assert patched == [(wrapper.BailingMoeV3KimiDeltaAttention, None, 1, 0)]
+    assert patched == [
+        (
+            (wrapper.BailingMoeV3KimiDeltaAttention, None, 1, 0),
+            {"activation_checkpointing": checkpointing},
+        )
+    ]
     # Only the text config switches to the registered SP interface; the
     # vision tower keeps resolving its own subconfig implementation.
     assert registered == [(model.config.text_config, 1)]

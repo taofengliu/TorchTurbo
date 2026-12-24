@@ -134,7 +134,11 @@ class TurboBailingMoeV3VLForConditionalGeneration(
         text_config = self.config.text_config
         patch_rms_norm(BailingMoeV3RMSNorm)
         patch_kda_forward(
-            BailingMoeV3KimiDeltaAttention, sp_group, sp_size, sp_rank
+            BailingMoeV3KimiDeltaAttention,
+            sp_group,
+            sp_size,
+            sp_rank,
+            activation_checkpointing=parallel_context["activation_checkpointing"],
         )
         # The shared interface records QK-clip observations at any SP size;
         # the vision tower keeps its own subconfig attention implementation.

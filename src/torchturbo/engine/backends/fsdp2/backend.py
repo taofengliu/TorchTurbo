@@ -1383,6 +1383,7 @@ class FSDP2Backend(BaseBackend):
             "dp": self.get_dp_info(),
             "sp": self.get_sp_info(),
             "ep": self.get_ep_info(),
+            "activation_checkpointing": self.config.activation_checkpointing,
         }
 
     def prepare_optimizer(

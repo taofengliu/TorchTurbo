@@ -1,12 +1,16 @@
 """Shared training attention adapters for Bailing text and vision-language models."""
 
-from typing import Any
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
 import torch
 from torch import nn
+from torch.autograd.graph import GradientEdge
 from torch.distributed import ProcessGroup
 
+from torchturbo.engine.config import ActivationCheckpointingConfig
 from torchturbo.runtime import get_device_runtime
+
 
 def patch_rms_norm(norm_cls: type[nn.Module]) -> None:
     """Route the supplied RMSNorm class through the device operator dispatcher."""
@@ -20,11 +24,218 @@ def patch_rms_norm(norm_cls: type[nn.Module]) -> None:
     norm_cls.forward = rms_norm_forward
 
 
+_KDARoot = torch.Tensor | GradientEdge | None
+
+
+def _stage_grad(
+    roots: tuple[_KDARoot, ...],
+    grad_outputs: tuple[torch.Tensor | None, ...],
+    inputs: tuple[torch.Tensor | None, ...],
+) -> tuple[torch.Tensor | None, ...]:
+    """Differentiate one stage of the recorded KDA attention graph.
+
+    A stage is the slice of the forward graph between two exchanges, so it
+    can run on the compute stream while earlier gradients travel on the
+    side stream. A root whose gradient has not arrived (``None``) or that
+    needs none is skipped: nothing below it needs a gradient either. An
+    input that is ``None``, needs no gradient or lies outside the stage
+    gets ``None``.
+
+    The graph is retained so every recorded stage stays available and the
+    backward of the Function can run more than once.
+    """
+    active = [
+        (root, grad_output)
+        for root, grad_output in zip(roots, grad_outputs)
+        if grad_output is not None and root is not None
+    ]
+    wanted = [
+        index
+        for index, candidate in enumerate(inputs)
+        if candidate is not None and candidate.requires_grad
+    ]
+    if not active or not wanted:
+        return (None,) * len(inputs)
+    grads = torch.autograd.grad(
+        tuple(root for root, _ in active),
+        [inputs[index] for index in wanted],
+        [grad_output for _, grad_output in active],
+        retain_graph=True,
+        allow_unused=True,
+    )
+    results: list[torch.Tensor | None] = [None] * len(inputs)
+    for index, grad in zip(wanted, grads):
+        results[index] = grad
+    return tuple(results)
+
+
+class _KDABoundaries(NamedTuple):
+    """Stage boundaries of one KDA forward.
+
+    Every boundary pairs the root produced by the stage below with the leaf
+    that the stage above starts from. An exchange gathers its input into the
+    leaf, and a cut detaches its input in place. Either entry is ``None``
+    when the root needs no gradient. The leaves isolate stages, and the
+    Function backward sums contributions to parameters shared by stages.
+    """
+
+    q: _KDARoot
+    q_exchanged: torch.Tensor | None
+    k: _KDARoot
+    k_exchanged: torch.Tensor | None
+    v: _KDARoot
+    v_exchanged: torch.Tensor | None
+    g: _KDARoot
+    g_exchanged: torch.Tensor | None
+    beta: _KDARoot
+    beta_exchanged: torch.Tensor | None
+    q_conv: _KDARoot
+    q_conv_cut: torch.Tensor | None
+    k_conv: _KDARoot
+    k_conv_cut: torch.Tensor | None
+    v_conv: _KDARoot
+    v_conv_cut: torch.Tensor | None
+    o: _KDARoot
+    o_exchanged: torch.Tensor | None
+    gate: _KDARoot
+    gate_cut: torch.Tensor | None
+
+
+class _KDAStages:
+    """Exchange bookkeeping for one sequence-parallel KDA attention forward.
+
+    Every Ulysses exchange of the forward passes through :meth:`exchange`.
+    In staged mode the sent tensor is detached so that the exchange stays
+    out of the autograd graph, and the result re-enters as a leaf only when
+    the sent tensor needs a gradient. ``boundaries`` maps
+    :class:`_KDABoundaries` field names to their roots and leaves. In plain
+    mode exchanges retain their autograd edges and cuts do nothing.
+
+    The backward sends each gradient through the inverse exchange with
+    :meth:`exchange_grad`, which records an event on the side stream. The
+    stage that consumes the gradient waits for that event only, through
+    :meth:`wait_grad`.
+    """
+
+    def __init__(
+        self,
+        sp_group: ProcessGroup | None,
+        sp_size: int,
+        a2a_stream: Any,
+        qkv_events: dict[str, Any],
+        grad_events: dict[str, Any],
+        gather_sequence: Any,
+        gather_heads: Any,
+        staged_backward: bool,
+        use_gradient_edges: bool,
+    ) -> None:
+        self.sp_group = sp_group
+        self.sp_size = sp_size
+        self.a2a_stream = a2a_stream
+        self.qkv_events = qkv_events
+        self.grad_events = grad_events
+        self.gather_sequence = gather_sequence
+        self.gather_heads = gather_heads
+        self.staged_backward = staged_backward
+        self.use_gradient_edges = use_gradient_edges
+        self.boundaries: dict[str, _KDARoot] = {}
+        self.events: dict[str, Any] = {}
+
+    def _exchange(self, exchange: Any, tensor: torch.Tensor) -> torch.Tensor:
+        return exchange(
+            tensor,
+            seq_dim=1,
+            head_dim=2,
+            sp_group=self.sp_group,
+            sp_size=self.sp_size,
+            a2a_stream=self.a2a_stream,
+        )
+
+    def exchange(
+        self, name: str, tensor: torch.Tensor, gather_heads: bool = False
+    ) -> torch.Tensor:
+        """Gather the sequence across SP ranks, or gather heads for the output.
+
+        The result is a leaf that needs a gradient only when the sent tensor
+        does, so a frozen branch saves nothing downstream of its gather. A
+        QKV gather records the event its convolution waits for.
+        """
+        if self.sp_size == 1:
+            return tensor
+        sent = tensor
+        exchange_input = sent.detach() if self.staged_backward else sent
+        tensor = self._exchange(
+            self.gather_heads if gather_heads else self.gather_sequence, exchange_input
+        )
+        if name in self.qkv_events:
+            self.qkv_events[name].record(self.a2a_stream)
+        if not self.staged_backward:
+            return tensor
+        leaf_name = f"{name}_exchanged"
+        if not sent.requires_grad:
+            self.boundaries[name] = None
+            self.boundaries[leaf_name] = None
+            return tensor
+        leaf = tensor.requires_grad_(True)
+        root = sent
+        if self.use_gradient_edges and name in ("q", "k", "v", "g", "beta"):
+            root = torch.autograd.graph.get_gradient_edge(sent)
+        self.boundaries[name] = root
+        self.boundaries[leaf_name] = leaf
+        return leaf
+
+    def cut(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
+        """Start the next stage at ``tensor``, which becomes a leaf of its own.
+
+        The tensor is the root of the stage that produced it, and the leaf
+        takes its place downstream. The leaf needs a gradient only when the
+        tensor does. Without sequence parallelism there is no staged
+        backward, so the tensor stays in the graph of its producer.
+        """
+        if self.sp_size == 1 or not self.staged_backward:
+            return tensor
+        leaf_name = f"{name}_cut"
+        if not tensor.requires_grad:
+            self.boundaries[name] = None
+            self.boundaries[leaf_name] = None
+            return tensor
+        leaf = tensor.detach().requires_grad_(True)
+        self.boundaries[name] = tensor
+        self.boundaries[leaf_name] = leaf
+        return leaf
+
+    def exchange_grad(
+        self, name: str, grad: torch.Tensor | None
+    ) -> torch.Tensor | None:
+        """Send a gradient back through the exchange of the same name.
+
+        A gradient that stayed ``None`` has no stage below it, so no
+        exchange is sent and :meth:`wait_grad` does not wait for one.
+        """
+        if grad is None:
+            return None
+        # The output was scattered along the sequence; every other exchange
+        # gathered it, so their inverses differ.
+        exchange = self.gather_heads if name != "o" else self.gather_sequence
+        grad = self._exchange(exchange, grad)
+        event = self.grad_events[name]
+        event.record(self.a2a_stream)
+        self.events[name] = event
+        return grad
+
+    def wait_grad(self, name: str) -> None:
+        """Let the compute stream wait for the gradient exchange of the same name."""
+        event = self.events.get(name)
+        if event is not None:
+            get_device_runtime().current_stream().wait_event(event)
+
+
 def patch_kda_forward(
     attention_cls: type[nn.Module],
     sp_group: ProcessGroup | None,
     sp_size: int,
     sp_rank: int,
+    activation_checkpointing: ActivationCheckpointingConfig | None = None,
 ) -> None:
     """Install packed KDA training with sequence gathering and head sharding.
 
@@ -34,7 +245,12 @@ def patch_kda_forward(
     parallelism all exchanges share one side stream: each QKV gather
     launches right after its projection and records an event on that
     stream, so its convolution waits only on that gather and overlaps the
-    exchanges still in flight.
+    exchanges still in flight. With reentrant or disabled activation
+    checkpointing, a training forward under sequence parallelism runs
+    through :class:`_KDASequenceParallel`, whose backward exchanges each
+    gradient on the same side stream as soon as the gradient exists. When
+    the engine uses non-reentrant checkpointing, exchanges instead remain
+    in the autograd graph so each checkpoint recomputes only once.
     """
     from fla.modules.fused_norm_gate import rms_norm_gated
 
@@ -45,12 +261,44 @@ def patch_kda_forward(
     from torchturbo.ops import ops
     from torchturbo.ops.packed_params import get_packed_params
 
+    staged_backward = (
+        activation_checkpointing is None
+        or not activation_checkpointing.enabled
+        or activation_checkpointing.use_reentrant
+    )
+    use_gradient_edges = (
+        activation_checkpointing is not None
+        and not activation_checkpointing.enabled
+    )
     a2a_stream = None
-    qkv_events = None
+    qkv_events: dict[str, Any] = {}
+    grad_events: dict[str, Any] = {}
     if sp_size > 1:
         device_runtime = get_device_runtime()
         a2a_stream = device_runtime.new_stream()
-        qkv_events = [device_runtime.new_event() for _ in range(3)]
+        # Each step re-records and re-waits the same events, so they are
+        # created once: three on the gathers of q, k and v, and one per
+        # gradient exchange of the backward below.
+        qkv_events = {
+            name: device_runtime.new_event() for name in ("q", "k", "v")
+        }
+        grad_events = {
+            name: device_runtime.new_event()
+            for name in ("o", "g", "beta", "q", "k", "v")
+        }
+
+    def make_stages() -> _KDAStages:
+        return _KDAStages(
+            sp_group,
+            sp_size,
+            a2a_stream,
+            qkv_events,
+            grad_events,
+            gather_seq_scatter_heads,
+            gather_heads_scatter_seq,
+            staged_backward,
+            use_gradient_edges,
+        )
 
     def get_parameter_local_cp(weight: torch.Tensor, dim: int) -> torch.Tensor:
         if sp_size == 1:
@@ -83,50 +331,20 @@ def patch_kda_forward(
             residual_in_fp32=residual_in_fp32,
         )
 
-    def sp_forward(
+    def run_kda(
         self: nn.Module,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor | None = None,
-        past_key_value: Any = None,
-        **kwargs: Any,
-    ) -> tuple[torch.Tensor, None, None]:
-        assert past_key_value is None, "KDA training does not accept a KV cache."
-        assert self.mode == "chunk", "Only chunk mode is supported in training."
-
-        # Global packed boundaries ride with the forward kwargs; the a2a
-        # gathers below rebuild the full sequence on each rank. Convolutions
-        # consume cached metadata with the padded tail as a final sequence.
-        batch_size, q_len, _ = hidden_states.shape
-        cu_seqlens = kwargs.get("cu_seqlens")
-        packed_params = get_packed_params(cu_seqlens, q_len * sp_size)
-        if packed_params is not None:
-            cu_seqlens = packed_params.cu_seqlens
-
+        cu_seqlens: torch.Tensor | None,
+        packed_params: Any,
+        stages: _KDAStages,
+    ) -> torch.Tensor:
         # Each gather launches right after its projection so the exchanges
         # pipeline against the remaining projections and convolutions; the
         # event recorded behind a gather marks its completion, and only its
         # convolution waits on it.
-        q = self.q_proj(hidden_states)
-        if sp_size > 1:
-            q = gather_seq_scatter_heads(
-                q, seq_dim=1, head_dim=2, sp_group=sp_group, sp_size=sp_size,
-                a2a_stream=a2a_stream,
-            )
-            qkv_events[0].record(a2a_stream)
-        k = self.k_proj(hidden_states)
-        if sp_size > 1:
-            k = gather_seq_scatter_heads(
-                k, seq_dim=1, head_dim=2, sp_group=sp_group, sp_size=sp_size,
-                a2a_stream=a2a_stream,
-            )
-            qkv_events[1].record(a2a_stream)
-        v = self.v_proj(hidden_states)
-        if sp_size > 1:
-            v = gather_seq_scatter_heads(
-                v, seq_dim=1, head_dim=2, sp_group=sp_group, sp_size=sp_size,
-                a2a_stream=a2a_stream,
-            )
-            qkv_events[2].record(a2a_stream)
+        q = stages.exchange("q", self.q_proj(hidden_states))
+        k = stages.exchange("k", self.k_proj(hidden_states))
+        v = stages.exchange("v", self.v_proj(hidden_states))
 
         # Compute g, beta from padded hidden_states (always [B, T/sp, H]
         # format), before the convolutions so they overlap the exchanges
@@ -136,22 +354,15 @@ def patch_kda_forward(
         else:
             g = self.f_b_proj(self.f_a_proj(hidden_states))
         beta = self.b_proj(hidden_states).float()
-        if sp_size > 1:
-            # Launched before the convolutions so these small exchanges
-            # finish while the convolutions run; the wait at the chunk
-            # consumer below covers them.
-            g = gather_seq_scatter_heads(
-                g, seq_dim=1, head_dim=2, sp_group=sp_group, sp_size=sp_size,
-                a2a_stream=a2a_stream,
-            )
-            beta = gather_seq_scatter_heads(
-                beta, seq_dim=1, head_dim=2, sp_group=sp_group, sp_size=sp_size,
-                a2a_stream=a2a_stream,
-            )
+        # Launched before the convolutions so these exchanges finish while
+        # the convolutions run; the wait at the chunk consumer below covers
+        # them.
+        g = stages.exchange("g", g)
+        beta = stages.exchange("beta", beta)
 
         # Every convolution must reset at the same boundaries as recurrent KDA.
         if sp_size > 1:
-            get_device_runtime().current_stream().wait_event(qkv_events[0])
+            get_device_runtime().current_stream().wait_event(qkv_events["q"])
         q, _ = ops.causal_conv1d(
             x=q,
             weight=get_parameter_local_cp(self.q_conv1d.weight, dim=0).squeeze(1),
@@ -163,8 +374,12 @@ def patch_kda_forward(
             output_final_state=False,
             packed_params=packed_params,
         )
+        # The conv outputs and the output gate end a stage. The leaf starts
+        # the next one, so the backward of the stage above cannot reach the
+        # parameters of the stage below.
+        q = stages.cut("q_conv", q)
         if sp_size > 1:
-            get_device_runtime().current_stream().wait_event(qkv_events[1])
+            get_device_runtime().current_stream().wait_event(qkv_events["k"])
         k, _ = ops.causal_conv1d(
             x=k,
             weight=get_parameter_local_cp(self.k_conv1d.weight, dim=0).squeeze(1),
@@ -176,8 +391,9 @@ def patch_kda_forward(
             output_final_state=False,
             packed_params=packed_params,
         )
+        k = stages.cut("k_conv", k)
         if sp_size > 1:
-            get_device_runtime().current_stream().wait_event(qkv_events[2])
+            get_device_runtime().current_stream().wait_event(qkv_events["v"])
         v, _ = ops.causal_conv1d(
             x=v,
             weight=get_parameter_local_cp(self.v_conv1d.weight, dim=0).squeeze(1),
@@ -189,6 +405,7 @@ def patch_kda_forward(
             output_final_state=False,
             packed_params=packed_params,
         )
+        v = stages.cut("v_conv", v)
 
         g = g.unflatten(-1, (-1, self.head_dim))
 
@@ -225,15 +442,11 @@ def patch_kda_forward(
             cu_seqlens=cu_seqlens,
         )
 
-        if sp_size > 1:
-            # o: [B, T, H/sp, V] -> [B, T/sp, H, V]. The scatter runs on
-            # the shared a2a stream; the gather-side exchanges return
-            # contiguous views, but this scattered layout needs an extra
-            # copy that _all_to_all_single keeps on the a2a stream.
-            o = gather_heads_scatter_seq(
-                o, seq_dim=1, head_dim=2, sp_group=sp_group, sp_size=sp_size,
-                a2a_stream=a2a_stream,
-            )
+        # o: [B, T, H/sp, V] -> [B, T/sp, H, V]. The scatter runs on the
+        # shared a2a stream; the gather-side exchanges return contiguous
+        # views, but this scattered layout needs an extra copy that
+        # _all_to_all_single keeps on the a2a stream.
+        o = stages.exchange("o", o, gather_heads=True)
 
         # Output gating uses the original local sequence and all of its heads.
         if self.no_kda_lora:
@@ -244,8 +457,198 @@ def patch_kda_forward(
         if sp_size > 1:
             get_device_runtime().current_stream().wait_stream(a2a_stream)
         self.o_norm.forward = norm_forward.__get__(self.o_norm)
-        o = self.o_norm(o, g)
-        o = self.o_proj(o.flatten(-2))
+        o = self.o_norm(o, stages.cut("gate", g))
+        return self.o_proj(o.flatten(-2))
+
+    def sp_forward(
+        self: nn.Module,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        past_key_value: Any = None,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, None, None]:
+        assert past_key_value is None, "KDA training does not accept a KV cache."
+        assert self.mode == "chunk", "Only chunk mode is supported in training."
+
+        # Global packed boundaries ride with the forward kwargs; the a2a
+        # gathers below rebuild the full sequence on each rank. Convolutions
+        # consume cached metadata with the padded tail as a final sequence.
+        _, q_len, _ = hidden_states.shape
+        cu_seqlens = kwargs.get("cu_seqlens")
+        packed_params = get_packed_params(cu_seqlens, q_len * sp_size)
+        if packed_params is not None:
+            cu_seqlens = packed_params.cu_seqlens
+
+        # Staged exchanges cut the autograd graph, so their training forward
+        # goes through the Function. Every parameter of the layer is an input
+        # of the Function: a parameter added to a projection later, such as a
+        # LoRA weight, receives its gradient as well. Plain checkpoint mode
+        # and forwards without gradients keep the exchanges in the graph.
+        if staged_backward and sp_size > 1 and torch.is_grad_enabled():
+            o = _KDASequenceParallel.apply(
+                self, run_kda, make_stages(), cu_seqlens, packed_params,
+                hidden_states, *self.parameters(),
+            )
+        else:
+            o = run_kda(self, hidden_states, cu_seqlens, packed_params, make_stages())
         return o, None, None
 
     attention_cls.forward = sp_forward
+
+
+class _KDASequenceParallel(torch.autograd.Function):
+    """Sequence-parallel KDA attention whose backward overlaps exchanges with compute.
+
+    The forward runs the attention on a detached leaf of ``hidden_states``
+    and records the exchange boundaries (:class:`_KDABoundaries`). Every
+    parameter of the layer is an input of the Function, so each one gets
+    its gradient from the backward. The backward walks the recorded graph
+    stage by stage on the compute stream: a stage hands the gradient of its
+    boundary to the side stream as soon as the gradient exists, and the
+    stage that consumes it waits only for that exchange. The last wait
+    covers every exchange, so the side stream is idle when the backward
+    returns.
+
+    With checkpointing, saved tensors own the recorded graph and can be
+    freed until recomputation. With engine checkpointing disabled, the five
+    local projection roots are gradient edges instead, so their activation
+    data is not retained just to keep the graph reachable. The other roots,
+    boundary leaves, hidden states, parameters, and output stay saved.
+
+    Second-order gradients are not supported: the recorded graph is
+    detached from ``hidden_states``, and the backward raises when it runs
+    with gradients enabled. The returned output shares its version counter
+    with the saved output, so modifying either in place before the backward
+    raises like modifying a saved tensor. A parameter's ``register_hook``
+    runs once for each recorded stage that uses it and once when the outer
+    graph accumulates the returned gradient.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        attention: nn.Module,
+        run: Callable[..., torch.Tensor],
+        stages: _KDAStages,
+        cu_seqlens: torch.Tensor | None,
+        packed_params: Any,
+        hidden_states: torch.Tensor,
+        *parameters: torch.Tensor,
+    ) -> torch.Tensor:
+        with torch.enable_grad():
+            hidden_leaf = hidden_states.detach().requires_grad_(
+                ctx.needs_input_grad[5]
+            )
+            out = run(attention, hidden_leaf, cu_seqlens, packed_params, stages)
+        boundaries = _KDABoundaries(**stages.boundaries)
+        ctx.boundary_edges = {
+            name: value
+            for name, value in boundaries._asdict().items()
+            if isinstance(value, GradientEdge)
+        }
+        saved_boundaries = boundaries._replace(
+            **{name: None for name in ctx.boundary_edges}
+        )
+        # Boundary ownership moves from the stages to the Function and is
+        # released with its saved tensors and gradient edges.
+        stages.boundaries = {}
+        ctx.stages = stages
+        ctx.save_for_backward(hidden_leaf, out, *saved_boundaries, *parameters)
+        return out.detach()
+
+    @staticmethod
+    def backward(
+        ctx: Any, grad_output: torch.Tensor
+    ) -> tuple[torch.Tensor | None, ...]:
+        if torch.is_grad_enabled():
+            raise RuntimeError(
+                "Sequence-parallel KDA attention does not support "
+                "create_graph=True or second-order gradients."
+            )
+        stages = ctx.stages
+        hidden, out, *rest = ctx.saved_tensors
+        num_boundaries = len(_KDABoundaries._fields)
+        boundaries = _KDABoundaries._make(rest[:num_boundaries])._replace(
+            **ctx.boundary_edges
+        )
+        parameters = rest[num_boundaries:]
+        # The gradient of the hidden states leads those of the parameters, so
+        # one slot aligns with one input of the Function.
+        accumulated: list[torch.Tensor | None] = [None] * (len(parameters) + 1)
+
+        def differentiate(
+            roots: tuple[_KDARoot, ...],
+            grad_outputs: tuple[torch.Tensor | None, ...],
+            leaves: tuple[torch.Tensor | None, ...] = (),
+        ) -> tuple[torch.Tensor | None, ...]:
+            """Run one stage and bank the hidden and parameter gradients it yields.
+
+            The stage reaches ``hidden`` and every parameter of the layer;
+            those outside the stage yield ``None``. The gradients of
+            ``leaves`` go to the caller.
+            """
+            grads = _stage_grad(
+                roots, grad_outputs, (hidden, *leaves, *parameters)
+            )
+            first_parameter = 1 + len(leaves)
+            for index, grad in enumerate((grads[0], *grads[first_parameter:])):
+                if grad is not None:
+                    total = accumulated[index]
+                    accumulated[index] = grad if total is None else total + grad
+            return grads[1:first_parameter]
+
+        # Output projection and gated norm. One pass produces both the leaf
+        # gradients and the parameter gradients. The output gate then runs
+        # on the compute stream under the output exchange.
+        grad_o_local, grad_gate = differentiate(
+            (out,),
+            (grad_output,),
+            (boundaries.o_exchanged, boundaries.gate_cut),
+        )
+        grad_o = stages.exchange_grad("o", grad_o_local)
+        differentiate((boundaries.gate,), (grad_gate,))
+
+        # Recurrent KDA starts once its exchanged output gradient arrives.
+        stages.wait_grad("o")
+        grad_q_conv, grad_k_conv, grad_v_conv, grad_g, grad_beta = differentiate(
+            (boundaries.o,),
+            (grad_o,),
+            (
+                boundaries.q_conv_cut,
+                boundaries.k_conv_cut,
+                boundaries.v_conv_cut,
+                boundaries.g_exchanged,
+                boundaries.beta_exchanged,
+            ),
+        )
+
+        # The gate gradients leave before the convolution backward, which
+        # runs under them.
+        grad_g = stages.exchange_grad("g", grad_g)
+        grad_beta = stages.exchange_grad("beta", grad_beta)
+        grad_q, grad_k, grad_v = differentiate(
+            (boundaries.q_conv, boundaries.k_conv, boundaries.v_conv),
+            (grad_q_conv, grad_k_conv, grad_v_conv),
+            (
+                boundaries.q_exchanged,
+                boundaries.k_exchanged,
+                boundaries.v_exchanged,
+            ),
+        )
+        # The convolution input gradients leave as soon as they exist.
+        grad_q = stages.exchange_grad("q", grad_q)
+        grad_k = stages.exchange_grad("k", grad_k)
+        grad_v = stages.exchange_grad("v", grad_v)
+
+        # Input-side projections. Each waits only for its own exchange.
+        stages.wait_grad("g")
+        stages.wait_grad("beta")
+        differentiate((boundaries.g, boundaries.beta), (grad_g, grad_beta))
+        stages.wait_grad("q")
+        differentiate((boundaries.q,), (grad_q,))
+        stages.wait_grad("k")
+        differentiate((boundaries.k,), (grad_k,))
+        stages.wait_grad("v")
+        differentiate((boundaries.v,), (grad_v,))
+
+        return (None, None, None, None, None, *accumulated)

@@ -44,6 +44,25 @@ def test_on_materialized_rebuilds_meta_rotary_buffer():
     assert inv_freq.device.type == get_device_runtime().device.type
 
 
+def test_on_parallelized_passes_checkpoint_config_to_kda_patch():
+    checkpointing = object()
+    sp_info = {"sp_group": None, "sp_size": 2, "sp_rank": 1}
+    model = SimpleNamespace(
+        config=SimpleNamespace(_attn_implementation="flash_attention_2"),
+        register_sp_attention_interface=Mock(),
+        patch_kda_forward=Mock(),
+    )
+
+    TurboBailingMoeV3ForCausalLM.on_parallelized(
+        model,
+        {"sp": sp_info, "activation_checkpointing": checkpointing},
+    )
+
+    model.patch_kda_forward.assert_called_once_with(
+        None, 2, 1, activation_checkpointing=checkpointing
+    )
+
+
 @pytest.mark.parametrize("attn_implementation", ["flash_attention_2", "turbo_ulysses"])
 def test_mla_forward_pads_v_and_slices_output_under_fa_kernels(
     monkeypatch, attn_implementation
