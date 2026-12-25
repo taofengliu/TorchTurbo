@@ -1,6 +1,7 @@
 """Shared training attention adapters for Bailing text and vision-language models."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any, NamedTuple
 
 import torch
@@ -8,7 +9,6 @@ from torch import nn
 from torch.autograd.graph import GradientEdge
 from torch.distributed import ProcessGroup
 
-from torchturbo.engine.config import ActivationCheckpointingConfig
 from torchturbo.runtime import get_device_runtime
 
 
@@ -25,6 +25,39 @@ def patch_rms_norm(norm_cls: type[nn.Module]) -> None:
 
 
 _KDARoot = torch.Tensor | GradientEdge | None
+
+
+@contextmanager
+def _stand_in_parameters(module: nn.Module) -> Iterator[dict[int, torch.Tensor]]:
+    """Replace every parameter of ``module`` by a leaf that shares its data.
+
+    Differentiating a stage with respect to a stand-in leaves the gradient
+    accumulator of the parameter, and with it the hooks registered on the
+    parameter, untouched. The outer graph then runs the hooks once, on the
+    total gradient that the Function returns.
+
+    The mapping gives the stand-in of a parameter by the id of the
+    parameter.
+    """
+    stand_ins: dict[int, torch.Tensor] = {}
+    replaced: list[tuple[nn.Module, str, nn.Parameter]] = []
+    for owner in module.modules():
+        for name, parameter in owner._parameters.items():
+            # A parameter registered as None has no data to stand in for.
+            if parameter is None:
+                continue
+            key = id(parameter)
+            if key not in stand_ins:
+                stand_ins[key] = parameter.detach().requires_grad_(
+                    parameter.requires_grad
+                )
+            replaced.append((owner, name, parameter))
+            owner._parameters[name] = stand_ins[key]
+    try:
+        yield stand_ins
+    finally:
+        for owner, name, parameter in reversed(replaced):
+            owner._parameters[name] = parameter
 
 
 def _stage_grad(
@@ -69,6 +102,17 @@ def _stage_grad(
     return tuple(results)
 
 
+def _scatters_sequence(name: str) -> bool:
+    """Whether the exchange of ``name`` gathers heads and scatters the sequence.
+
+    Every exchange gathers the sequence of a local projection. Only the
+    exchange of the recurrent output goes the other way: it brings the head
+    shards back to the rank that holds their sequence. A gradient takes the
+    inverse of the exchange of its boundary.
+    """
+    return name == "o"
+
+
 class _KDABoundaries(NamedTuple):
     """Stage boundaries of one KDA forward.
 
@@ -105,11 +149,12 @@ class _KDAStages:
     """Exchange bookkeeping for one sequence-parallel KDA attention forward.
 
     Every Ulysses exchange of the forward passes through :meth:`exchange`.
-    In staged mode the sent tensor is detached so that the exchange stays
-    out of the autograd graph, and the result re-enters as a leaf only when
-    the sent tensor needs a gradient. ``boundaries`` maps
-    :class:`_KDABoundaries` field names to their roots and leaves. In plain
-    mode exchanges retain their autograd edges and cuts do nothing.
+    The sent tensor is detached so that the exchange stays out of the
+    autograd graph, and the result re-enters as a leaf only when the sent
+    tensor needs a gradient. ``boundaries`` maps :class:`_KDABoundaries`
+    field names to their roots and leaves. Without sequence parallelism
+    there are no boundaries: an exchange is the identity and a cut keeps
+    the tensor in the graph of its producer.
 
     The backward sends each gradient through the inverse exchange with
     :meth:`exchange_grad`, which records an event on the side stream. The
@@ -126,8 +171,6 @@ class _KDAStages:
         grad_events: dict[str, Any],
         gather_sequence: Any,
         gather_heads: Any,
-        staged_backward: bool,
-        use_gradient_edges: bool,
     ) -> None:
         self.sp_group = sp_group
         self.sp_size = sp_size
@@ -136,8 +179,6 @@ class _KDAStages:
         self.grad_events = grad_events
         self.gather_sequence = gather_sequence
         self.gather_heads = gather_heads
-        self.staged_backward = staged_backward
-        self.use_gradient_edges = use_gradient_edges
         self.boundaries: dict[str, _KDARoot] = {}
 
     def _exchange(self, exchange: Any, tensor: torch.Tensor) -> torch.Tensor:
@@ -150,9 +191,7 @@ class _KDAStages:
             a2a_stream=self.a2a_stream,
         )
 
-    def exchange(
-        self, name: str, tensor: torch.Tensor, gather_heads: bool = False
-    ) -> torch.Tensor:
+    def exchange(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
         """Gather the sequence across SP ranks, or gather heads for the output.
 
         The result is a leaf that needs a gradient only when the sent tensor
@@ -162,22 +201,25 @@ class _KDAStages:
         if self.sp_size == 1:
             return tensor
         sent = tensor
-        exchange_input = sent.detach() if self.staged_backward else sent
-        tensor = self._exchange(
-            self.gather_heads if gather_heads else self.gather_sequence, exchange_input
-        )
+        if _scatters_sequence(name):
+            exchange = self.gather_heads
+        else:
+            exchange = self.gather_sequence
+        tensor = self._exchange(exchange, sent.detach())
         if name in self.qkv_events:
             self.qkv_events[name].record(self.a2a_stream)
-        if not self.staged_backward:
-            return tensor
         leaf_name = f"{name}_exchanged"
         if not sent.requires_grad:
             self.boundaries[name] = None
             self.boundaries[leaf_name] = None
             return tensor
         leaf = tensor.requires_grad_(True)
-        root = sent
-        if self.use_gradient_edges and name in ("q", "k", "v", "g", "beta"):
+        # The root of an input projection is a gradient edge: it locates the
+        # node of the projection without keeping the projection output alive
+        # until the backward. The output exchange keeps its tensor, which
+        # shares storage with the leaf above it either way.
+        root: _KDARoot = sent
+        if name in ("q", "k", "v", "g", "beta"):
             root = torch.autograd.graph.get_gradient_edge(sent)
         self.boundaries[name] = root
         self.boundaries[leaf_name] = leaf
@@ -191,7 +233,7 @@ class _KDAStages:
         tensor does. Without sequence parallelism there is no staged
         backward, so the tensor stays in the graph of its producer.
         """
-        if not self.staged_backward:
+        if self.sp_size == 1:
             return tensor
         leaf_name = f"{name}_cut"
         if not tensor.requires_grad:
@@ -213,9 +255,10 @@ class _KDAStages:
         """
         if grad is None:
             return None
-        # The output was scattered along the sequence; every other exchange
-        # gathered it, so their inverses differ.
-        exchange = self.gather_heads if name != "o" else self.gather_sequence
+        if _scatters_sequence(name):
+            exchange = self.gather_sequence
+        else:
+            exchange = self.gather_heads
         grad = self._exchange(exchange, grad)
         self.grad_events[name].record(self.a2a_stream)
         return grad
@@ -235,7 +278,6 @@ def patch_kda_forward(
     sp_group: ProcessGroup | None,
     sp_size: int,
     sp_rank: int,
-    activation_checkpointing: ActivationCheckpointingConfig | None = None,
 ) -> None:
     """Install packed KDA training with sequence gathering and head sharding.
 
@@ -248,13 +290,11 @@ def patch_kda_forward(
     and overlaps the exchanges still in flight. A larger batch runs every
     exchange on the compute stream, in step with the computation.
 
-    With reentrant or disabled activation checkpointing, a training forward
-    under sequence parallelism runs through :class:`_KDASequenceParallel`,
-    whose backward exchanges each gradient on the same side stream as soon
-    as the gradient exists. When the engine uses non-reentrant
-    checkpointing, exchanges instead stay in the autograd graph: every stage
-    of the staged backward is a separate autograd call, and each of them
-    would recompute the checkpointed module once more.
+    A training forward under sequence parallelism runs through
+    :class:`_KDASequenceParallel`, whose backward exchanges each gradient
+    on the same side stream as soon as the gradient exists. The batch size
+    of one applies to it as well: a larger batch exchanges the gradients on
+    the compute stream, in step with the computation.
     """
     from fla.modules.fused_norm_gate import rms_norm_gated
 
@@ -265,17 +305,6 @@ def patch_kda_forward(
     from torchturbo.ops import ops
     from torchturbo.ops.packed_params import get_packed_params
 
-    # Stages exist only under sequence parallelism, where every exchange
-    # cuts the autograd graph.
-    staged_backward = sp_size > 1 and (
-        activation_checkpointing is None
-        or not activation_checkpointing.enabled
-        or activation_checkpointing.use_reentrant
-    )
-    use_gradient_edges = (
-        activation_checkpointing is not None
-        and not activation_checkpointing.enabled
-    )
     a2a_stream = None
     qkv_events: dict[str, Any] = {}
     grad_events: dict[str, Any] = {}
@@ -302,8 +331,6 @@ def patch_kda_forward(
             grad_events,
             gather_seq_scatter_heads,
             gather_heads_scatter_seq,
-            staged_backward,
-            use_gradient_edges,
         )
 
     def get_parameter_local_cp(weight: torch.Tensor, dim: int) -> torch.Tensor:
@@ -452,7 +479,7 @@ def patch_kda_forward(
         # shared a2a stream; the gather-side exchanges return contiguous
         # views, but this scattered layout needs an extra copy that
         # _all_to_all_single keeps on the a2a stream.
-        o = stages.exchange("o", o, gather_heads=True)
+        o = stages.exchange("o", o)
 
         # Output gating uses the original local sequence and all of its heads.
         if self.no_kda_lora:
@@ -485,12 +512,12 @@ def patch_kda_forward(
         if packed_params is not None:
             cu_seqlens = packed_params.cu_seqlens
 
-        # Staged exchanges cut the autograd graph, so their training forward
-        # goes through the Function. Every parameter of the layer is an input
-        # of the Function: a parameter added to a projection later, such as a
-        # LoRA weight, receives its gradient as well. Plain checkpoint mode
-        # and forwards without gradients keep the exchanges in the graph.
-        if staged_backward and torch.is_grad_enabled():
+        # Staged exchanges cut the autograd graph, so a training forward
+        # under sequence parallelism goes through the Function. Every
+        # parameter of the layer is an input of the Function: a parameter
+        # added to a projection later, such as a LoRA weight, receives its
+        # gradient as well. A forward without gradients records nothing.
+        if sp_size > 1 and torch.is_grad_enabled():
             o = _KDASequenceParallel.apply(
                 self, run_kda, make_stages(), cu_seqlens, packed_params,
                 hidden_states, *self.parameters(),
@@ -506,29 +533,34 @@ class _KDASequenceParallel(torch.autograd.Function):
     """Sequence-parallel KDA attention whose backward overlaps exchanges with compute.
 
     The forward runs the attention on a detached leaf of ``hidden_states``
-    and records the exchange boundaries (:class:`_KDABoundaries`). Every
-    parameter of the layer is an input of the Function, so each one gets
-    its gradient from the backward. The backward walks the recorded graph
-    stage by stage on the compute stream: a stage hands the gradient of its
-    boundary to the side stream as soon as the gradient exists, and the
-    stage that consumes it waits only for that exchange. The last wait
-    covers every exchange, so the side stream is idle when the backward
-    returns.
+    and on stand-ins of the parameters, and records the exchange boundaries
+    (:class:`_KDABoundaries`). Every parameter of the layer is an input of
+    the Function, so each one gets its gradient from the backward. The
+    backward walks the recorded graph stage by stage on the compute stream:
+    a stage hands the gradient of its boundary to the side stream as soon as
+    the gradient exists, and the stage that consumes it waits only for that
+    exchange. The last wait covers every exchange, so the side stream is
+    idle when the backward returns.
 
-    With checkpointing, saved tensors own the recorded graph and can be
-    freed until recomputation. With engine checkpointing disabled, the five
-    local projection roots are gradient edges instead, so their activation
+    The five local projection roots are gradient edges, so their activation
     data is not retained just to keep the graph reachable. The other roots,
-    boundary leaves, hidden states, parameters, and output stay saved.
+    boundary leaves, hidden states, parameter stand-ins, and output stay
+    saved.
+
+    Every stage of the backward is an autograd call of its own. Under a
+    checkpoint with ``use_reentrant=False``, an unpack recomputes the
+    checkpointed region once per autograd call, so a backward that does not
+    run under ``torch.utils.checkpoint.GraphExecGroup`` recomputes the
+    region once per stage. The group, which the engine supplies around the
+    backward, recomputes the region once for all of them.
 
     Second-order gradients are not supported: the recorded graph is
     detached from ``hidden_states``, and the backward raises when it runs
     with gradients enabled. The returned output shares its version counter
     with the saved output, so modifying either in place before the backward
     raises like modifying a saved tensor. A parameter's ``register_hook``
-    runs once for each recorded stage that uses it and once more when the
-    outer graph accumulates the returned gradient, so a hook that changes
-    the gradient changes it once per stage.
+    runs once per backward, on the total gradient that the Function
+    returns, as in a plain autograd graph.
     """
 
     @staticmethod
@@ -546,7 +578,19 @@ class _KDASequenceParallel(torch.autograd.Function):
             hidden_leaf = hidden_states.detach().requires_grad_(
                 ctx.needs_input_grad[5]
             )
-            out = run(attention, hidden_leaf, cu_seqlens, packed_params, stages)
+            # The recorded graph uses stand-ins of the parameters, so no
+            # stage reaches the hook of a parameter.
+            with _stand_in_parameters(attention) as stand_in_of:
+                out = run(attention, hidden_leaf, cu_seqlens, packed_params, stages)
+        stand_ins = tuple(
+            stand_in_of[id(parameter)] for parameter in parameters
+        )
+        output = out.detach()
+        if not out.requires_grad:
+            # Nothing in the computation takes a gradient, for example when
+            # only a parameter outside of it is trainable. The output then
+            # has no grad_fn, like the output of the plain path.
+            ctx.mark_non_differentiable(output)
         boundaries = _KDABoundaries(**stages.boundaries)
         ctx.boundary_edges = {
             name: value
@@ -560,8 +604,10 @@ class _KDASequenceParallel(torch.autograd.Function):
         # released with its saved tensors and gradient edges.
         stages.boundaries = {}
         ctx.stages = stages
-        ctx.save_for_backward(hidden_leaf, out, *saved_boundaries, *parameters)
-        return out.detach()
+        # One saved stand-in lines up with one parameter input of the
+        # Function, and the parameters themselves stay with the module.
+        ctx.save_for_backward(hidden_leaf, out, *saved_boundaries, *stand_ins)
+        return output
 
     @staticmethod
     def backward(
@@ -578,10 +624,10 @@ class _KDASequenceParallel(torch.autograd.Function):
         boundaries = _KDABoundaries._make(rest[:num_boundaries])._replace(
             **ctx.boundary_edges
         )
-        parameters = rest[num_boundaries:]
+        stand_ins = rest[num_boundaries:]
         # The gradient of the hidden states leads those of the parameters, so
         # one slot aligns with one input of the Function.
-        accumulated: list[torch.Tensor | None] = [None] * (len(parameters) + 1)
+        accumulated: list[torch.Tensor | None] = [None] * (len(stand_ins) + 1)
 
         def differentiate(
             roots: tuple[_KDARoot, ...],
@@ -590,12 +636,12 @@ class _KDASequenceParallel(torch.autograd.Function):
         ) -> tuple[torch.Tensor | None, ...]:
             """Run one stage and bank the hidden and parameter gradients it yields.
 
-            The stage reaches ``hidden`` and every parameter of the layer;
-            those outside the stage yield ``None``. The gradients of
-            ``leaves`` go to the caller.
+            The stage reaches ``hidden`` and the stand-in of every parameter
+            of the layer; those outside the stage yield ``None``. The
+            gradients of ``leaves`` go to the caller.
             """
             grads = _stage_grad(
-                roots, grad_outputs, (hidden, *leaves, *parameters)
+                roots, grad_outputs, (hidden, *leaves, *stand_ins)
             )
             first_parameter = 1 + len(leaves)
             for index, grad in enumerate((grads[0], *grads[first_parameter:])):

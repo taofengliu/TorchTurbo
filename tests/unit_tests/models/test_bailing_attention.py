@@ -15,7 +15,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch import nn
-from torch.utils.checkpoint import checkpoint
+from torch.utils.checkpoint import GraphExecGroup, checkpoint
 
 import torchturbo.ops as turbo_ops
 from torchturbo.engine.config import ActivationCheckpointingConfig
@@ -336,9 +336,7 @@ def _block_exchange(tensor, sp_size, to_gathered):
     )
 
 
-def _install_overlapped_kda(
-    monkeypatch, log, sp_size=2, activation_checkpointing=None, plain_ops=False
-):
+def _install_overlapped_kda(monkeypatch, log, sp_size=2, plain_ops=False):
     """Install the SP KDA forward with differentiable, logged stand-ins.
 
     Tests cannot spawn SP ranks, so exchanges become single-process
@@ -348,8 +346,6 @@ def _install_overlapped_kda(
     event calls into ``log``. With ``plain_ops`` or no log, ordinary PyTorch
     operators avoid retaining extra outputs in the custom logging Function.
     """
-    if activation_checkpointing is None:
-        activation_checkpointing = ActivationCheckpointingConfig(enabled=False)
     logged_ops = log is not None and not plain_ops
 
     from torchturbo.models.modules.attention.ulysses import ulysses as ulysses_module
@@ -501,11 +497,7 @@ def _install_overlapped_kda(
     monkeypatch.setattr(ulysses_module, "gather_heads_scatter_seq", gather_heads)
     monkeypatch.setattr(attention, "get_device_runtime", lambda: runtime)
     attention.patch_kda_forward(
-        _TrainableKDA,
-        object(),
-        sp_size,
-        sp_size - 1,
-        activation_checkpointing=activation_checkpointing,
+        _TrainableKDA, object(), sp_size, sp_size - 1
     )
     if logged_ops:
         return LoggedLinear
@@ -717,12 +709,7 @@ def test_kda_sp_backward_survives_activation_checkpointing(
     monkeypatch, use_reentrant, no_kda_lora
 ):
     """Recomputing the forward inside backward keeps the same gradients."""
-    checkpointing = ActivationCheckpointingConfig(
-        enabled=True, use_reentrant=use_reentrant
-    )
-    linear = _install_overlapped_kda(
-        monkeypatch, [], activation_checkpointing=checkpointing
-    )
+    linear = _install_overlapped_kda(monkeypatch, [])
     torch.manual_seed(0)
     module = _make_trainable_kda(no_kda_lora, linear)
     hidden, parameters = _kda_inputs(module)
@@ -783,25 +770,37 @@ class _LoggedExchange(torch.autograd.Function):
 class _PlainStages:
     """Stages of one plain autograd graph: exchanges keep their edge and cuts keep the graph."""
 
-    def exchange(self, name, tensor, gather_heads=False):
-        return _LoggedExchange.apply(tensor, 2, not gather_heads)
+    def __init__(self, sp_group=None):
+        # Without a process group, an exchange is a single-process stand-in.
+        self.sp_group = sp_group
+
+    def exchange(self, name, tensor):
+        gather_heads = attention._scatters_sequence(name)
+        if self.sp_group is None:
+            return _LoggedExchange.apply(tensor, 2, not gather_heads)
+        from torchturbo.models.modules.attention.ulysses import ulysses
+
+        exchanges = (ulysses.gather_seq_scatter_heads, ulysses.gather_heads_scatter_seq)
+        return exchanges[gather_heads](
+            tensor, seq_dim=1, head_dim=2, sp_group=self.sp_group, sp_size=2
+        )
 
     def cut(self, name, tensor):
         return tensor
 
 
-def _install_plain_kda(monkeypatch):
+def _install_plain_kda(monkeypatch, sp_group=None):
     """Let the KDA layer build one plain autograd graph through the same body.
 
     The body is the one the recorded path stages, and the exchanges keep
     their autograd edge, so the plain graph is what the recorded backward
-    has to reproduce.
+    has to reproduce. With ``sp_group`` the exchanges are real collectives.
     """
 
     class Plain:
         @staticmethod
         def apply(attention, run, stages, cu_seqlens, packed_params, hidden, *parameters):
-            return run(attention, hidden, cu_seqlens, packed_params, _PlainStages())
+            return run(attention, hidden, cu_seqlens, packed_params, _PlainStages(sp_group))
 
     monkeypatch.setattr(attention, "_KDASequenceParallel", Plain)
 
@@ -812,7 +811,9 @@ def _gradients(module, hidden_values, hidden_requires_grad):
         parameter.grad = None
     hidden = hidden_values.clone().requires_grad_(hidden_requires_grad)
     cu_seqlens = torch.tensor(CU_SEQLENS, dtype=torch.int32)
-    module(hidden, cu_seqlens=cu_seqlens)[0].sum().backward()
+    # The engine runs every backward under such a group.
+    with GraphExecGroup():
+        module(hidden, cu_seqlens=cu_seqlens)[0].sum().backward()
     return (hidden.grad, *(parameter.grad for parameter in module.parameters()))
 
 
@@ -851,7 +852,13 @@ def _kda_layer(monkeypatch, no_kda_lora, log=None, adapter=False):
 def test_kda_sp_backward_matches_engine_activation_checkpointing(
     monkeypatch, enabled, use_reentrant
 ):
-    """The engine checkpoint wrapper recomputes once and preserves gradients."""
+    """Every checkpoint mode of the engine recomputes at most once.
+
+    Each stage of the staged backward is an autograd call of its own. The
+    engine runs the backward under the group that lets all of them share one
+    recomputation of the checkpointed module, and the gradients stay those
+    of the plain graph.
+    """
     from torchturbo.engine.backends.fsdp2.backend import (
         FSDP2Backend,
         _ResolvedFSDPPlan,
@@ -863,12 +870,7 @@ def test_kda_sp_backward_matches_engine_activation_checkpointing(
     checkpointing = ActivationCheckpointingConfig(
         enabled=enabled, use_reentrant=use_reentrant
     )
-    linear = _install_overlapped_kda(
-        monkeypatch,
-        [],
-        activation_checkpointing=checkpointing,
-        plain_ops=True,
-    )
+    linear = _install_overlapped_kda(monkeypatch, [], plain_ops=True)
     torch.manual_seed(0)
     module = _make_trainable_kda(False, linear)
     torch.manual_seed(1)
@@ -877,21 +879,21 @@ def test_kda_sp_backward_matches_engine_activation_checkpointing(
         _install_plain_kda(plain_patch)
         expected = _gradients(module, hidden_values, True)
 
-    forward_count = 0
+    num_forward_calls = 0
     original_forward = module.forward
 
     def counting_forward(*args, **kwargs):
-        nonlocal forward_count
-        forward_count += 1
+        nonlocal num_forward_calls
+        num_forward_calls += 1
         return original_forward(*args, **kwargs)
 
     module.forward = counting_forward
-    staged_grad_count = 0
+    num_staged_grad_calls = 0
     original_stage_grad = attention._stage_grad
 
     def counting_stage_grad(*args, **kwargs):
-        nonlocal staged_grad_count
-        staged_grad_count += 1
+        nonlocal num_staged_grad_calls
+        num_staged_grad_calls += 1
         return original_stage_grad(*args, **kwargs)
 
     monkeypatch.setattr(attention, "_stage_grad", counting_stage_grad)
@@ -907,15 +909,10 @@ def test_kda_sp_backward_matches_engine_activation_checkpointing(
 
     actual = _gradients(module, hidden_values, True)
 
-    assert forward_count == 1 + enabled
-    if enabled and not use_reentrant:
-        # A stage of the staged backward is an autograd call of its own,
-        # and each one unpacks the saved tensors of the checkpoint, which
-        # recomputes the whole module again. Plain exchanges keep the
-        # backward to the single recompute counted above.
-        assert staged_grad_count == 0
-    else:
-        assert staged_grad_count > 0
+    # With checkpointing the module runs once more when the backward
+    # recomputes it; no stage of the backward adds a recomputation.
+    assert num_forward_calls == 1 + enabled
+    assert num_staged_grad_calls > 0
     _assert_same_gradients(actual, expected)
 
 
@@ -1103,6 +1100,40 @@ def test_kda_sp_backward_keeps_a_tensor_without_a_gradient_at_none(monkeypatch, 
     assert silencing.grad is None
 
 
+def test_kda_sp_output_without_a_gradient_path_matches_plain(monkeypatch):
+    """A layer whose only trainable parameter is unused yields a plain output.
+
+    Neither the hidden states nor any parameter of the computation needs a
+    gradient, so the plain path returns an output without a ``grad_fn``. The
+    recorded path returns the same, and a trainable operator downstream of
+    it still gets its gradient.
+    """
+    module = _kda_layer(monkeypatch, no_kda_lora=False)
+    _freeze(module, set())
+    module.unused_adapter = nn.Parameter(torch.zeros(2, dtype=torch.float64))
+    downstream = nn.Linear(HIDDEN_SIZE, HIDDEN_SIZE, bias=False, dtype=torch.float64)
+    torch.manual_seed(1)
+    hidden_values = torch.randn(1, 2, HIDDEN_SIZE, dtype=torch.float64)
+    cu_seqlens = torch.tensor(CU_SEQLENS, dtype=torch.int32)
+
+    def gradients():
+        for parameter in module.parameters():
+            parameter.grad = None
+        downstream.zero_grad()
+        output, _, _ = module(hidden_values.clone(), cu_seqlens=cu_seqlens)
+        assert not output.requires_grad
+        downstream(output).sum().backward()
+        return (downstream.weight.grad.clone(), module.unused_adapter.grad)
+
+    recorded = gradients()
+
+    _install_plain_kda(monkeypatch)
+    plain = gradients()
+
+    torch.testing.assert_close(recorded[0], plain[0])
+    assert recorded[1] is None
+
+
 def test_kda_sp_backward_accumulates_a_weight_shared_by_two_stages(monkeypatch):
     """A weight that two stages use receives the sum of their gradients."""
     module = _kda_layer(monkeypatch, no_kda_lora=False)
@@ -1124,13 +1155,13 @@ def test_kda_sp_backward_matches_plain_autograd_on_random_freezes(monkeypatch):
     torch.manual_seed(1)
     hidden_values = torch.randn(1, 2, HIDDEN_SIZE, dtype=torch.float64)
     choices = random.Random(0)
-    cases = 0
+    num_cases = 0
     for _ in range(40):
         trainable = {name for name in names if choices.random() < 0.4}
         hidden_requires_grad = choices.random() < 0.5
         if not trainable and not hidden_requires_grad:
             continue
-        cases += 1
+        num_cases += 1
         _freeze(module, trainable)
         recorded = _gradients(module, hidden_values, hidden_requires_grad)
 
@@ -1138,7 +1169,42 @@ def test_kda_sp_backward_matches_plain_autograd_on_random_freezes(monkeypatch):
             _install_plain_kda(plain_patch)
             plain = _gradients(module, hidden_values, hidden_requires_grad)
         _assert_same_gradients(recorded, plain)
-    assert cases == 40
+    assert num_cases == 40
+
+
+@pytest.mark.parametrize("shared_by_two_stages", [False, True])
+def test_kda_sp_backward_runs_a_parameter_hook_once(monkeypatch, shared_by_two_stages):
+    """A parameter's ``register_hook`` sees the total gradient exactly once.
+
+    The recorded graph runs the hook of no parameter: the Function
+    differentiates stand-ins that share the parameters' data. The hook runs
+    when the outer graph accumulates the gradient that the Function returns,
+    as in the plain graph, also for a weight that two stages share.
+    """
+    module = _kda_layer(monkeypatch, no_kda_lora=False)
+    if shared_by_two_stages:
+        # The same projection serves q and k.
+        module.k_proj = module.q_proj
+    torch.manual_seed(1)
+    hidden_values = torch.randn(1, 2, HIDDEN_SIZE, dtype=torch.float64)
+    calls = []
+
+    def hook(grad):
+        calls.append(grad.clone())
+        return grad * 2
+
+    handle = module.q_proj.weight.register_hook(hook)
+    recorded = _gradients(module, hidden_values, True)
+    recorded_calls = list(calls)
+    del calls[:]
+
+    _install_plain_kda(monkeypatch)
+    plain = _gradients(module, hidden_values, True)
+
+    _assert_same_gradients(recorded, plain)
+    assert len(recorded_calls) == len(calls) == 1
+    torch.testing.assert_close(recorded_calls[0], calls[0])
+    handle.remove()
 
 
 def _live(references):
@@ -1150,34 +1216,33 @@ def _live(references):
 def test_kda_sp_releases_the_recorded_graph(monkeypatch, checkpointed):
     """The tensors of the recorded graph live until the backward and no longer.
 
-    Without checkpointing, roots that stay saved remain live until backward.
-    A checkpointed forward frees saved roots with its activations, and both
-    paths release the remaining roots in backward while the output is still
+    An input projection root is a gradient edge and never stays alive for the
+    backward. Without checkpointing, the other boundary tensors remain live
+    until backward. A checkpointed forward frees them with its activations,
+    and both paths release them in backward while the output is still
     referenced.
     """
 
     def track(monkeypatch):
-        references = []
+        saved, roots = [], []
 
         class Tracked(attention._KDAStages):
             # The tensors that enter a boundary; the leaves that leave one
             # share nothing with them but their storage.
-            def exchange(self, name, tensor, gather_heads=False):
-                references.append(weakref.ref(tensor))
-                return super().exchange(name, tensor, gather_heads)
+            def exchange(self, name, tensor):
+                enters = saved if attention._scatters_sequence(name) else roots
+                enters.append(weakref.ref(tensor))
+                return super().exchange(name, tensor)
 
             def cut(self, name, tensor):
-                references.append(weakref.ref(tensor))
+                saved.append(weakref.ref(tensor))
                 return super().cut(name, tensor)
 
         monkeypatch.setattr(attention, "_KDAStages", Tracked)
-        return references
+        return saved, roots
 
-    references = track(monkeypatch)
+    saved, roots = track(monkeypatch)
     module = _kda_layer(monkeypatch, no_kda_lora=False)
-    if checkpointed:
-        # Direct low-level patching keeps the legacy saved-root behavior.
-        attention.patch_kda_forward(_TrainableKDA, object(), 2, 1)
     hidden = torch.randn(1, 2, HIDDEN_SIZE, dtype=torch.float64, requires_grad=True)
     cu_seqlens = torch.tensor(CU_SEQLENS, dtype=torch.int32)
 
@@ -1185,10 +1250,11 @@ def test_kda_sp_releases_the_recorded_graph(monkeypatch, checkpointed):
         return module(hidden, cu_seqlens=cu_seqlens)[0]
 
     output = checkpoint(layer, use_reentrant=False) if checkpointed else layer()
-    assert references
-    assert bool(_live(references)) == (not checkpointed)
+    assert saved and roots
+    assert _live(roots) == 0
+    assert bool(_live(saved)) == (not checkpointed)
     output.sum().backward()
-    assert _live(references) == 0
+    assert _live(saved) == 0
 
 
 def test_kda_sp_without_checkpoint_releases_local_projection_root_lifetime(
@@ -1198,16 +1264,12 @@ def test_kda_sp_without_checkpoint_releases_local_projection_root_lifetime(
     references = {}
 
     class Tracked(attention._KDAStages):
-        def exchange(self, name, tensor, gather_heads=False):
+        def exchange(self, name, tensor):
             references[name] = weakref.ref(tensor)
-            return super().exchange(name, tensor, gather_heads)
+            return super().exchange(name, tensor)
 
     monkeypatch.setattr(attention, "_KDAStages", Tracked)
-    linear = _install_overlapped_kda(
-        monkeypatch,
-        None,
-        activation_checkpointing=ActivationCheckpointingConfig(enabled=False),
-    )
+    linear = _install_overlapped_kda(monkeypatch, None)
     torch.manual_seed(0)
     module = _make_trainable_kda(False, linear)
     torch.manual_seed(1)
@@ -1237,19 +1299,31 @@ def test_kda_sp_backward_releases_consumed_gradients(monkeypatch):
     still to run.
     """
     leaf_gradients = []
+    leaf_ids = set()
     sent_gradients = {}
     alive = {}
     original_stage_grad = attention._stage_grad
 
     def tracked_stage_grad(roots, grad_outputs, inputs):
         grads = original_stage_grad(roots, grad_outputs, inputs)
-        # inputs = (hidden, *leaves, *parameters), in that order.
+        # inputs = (hidden, *leaves, *stand-ins). The leaves are the tensors
+        # that cut or exchange created; their gradients are released below.
         for grad, tensor in zip(grads[1:], inputs[1:]):
-            if grad is not None and not isinstance(tensor, nn.Parameter):
+            if grad is not None and id(tensor) in leaf_ids:
                 leaf_gradients.append(weakref.ref(grad))
         return grads
 
     class Tracked(attention._KDAStages):
+        def exchange(self, name, tensor):
+            leaf = super().exchange(name, tensor)
+            leaf_ids.add(id(leaf))
+            return leaf
+
+        def cut(self, name, tensor):
+            leaf = super().cut(name, tensor)
+            leaf_ids.add(id(leaf))
+            return leaf
+
         def exchange_grad(self, name, grad):
             grad = super().exchange_grad(name, grad)
             if grad is not None:
@@ -1316,12 +1390,14 @@ class _NoDeviceEvents:
         return None
 
 
-def _gradients_across_real_exchanges(rank, sp_group, checkpointing):
+def _gradients_across_real_exchanges(rank, sp_group, recorded):
     """Gradients of one KDA layer whose exchanges are real all-to-all collectives.
 
     The other tests replace each exchange with a single-process map. Here
     both ranks build the same layer and feed it their own shard of the
-    hidden states, so the backward exchanges gradients through gloo.
+    hidden states, so the backward exchanges gradients through gloo. With
+    ``recorded`` the layer runs its staged backward; otherwise the exchanges
+    stay in one plain autograd graph.
     """
     from torchturbo.models.modules.attention.ulysses import ulysses as ulysses
 
@@ -1330,21 +1406,15 @@ def _gradients_across_real_exchanges(rank, sp_group, checkpointing):
             ulysses.gather_seq_scatter_heads,
             ulysses.gather_heads_scatter_seq,
         )
-        linear = _install_overlapped_kda(
-            patch,
-            [],
-            sp_size=2,
-            activation_checkpointing=checkpointing,
-            plain_ops=True,
-        )
+        linear = _install_overlapped_kda(patch, [], sp_size=2, plain_ops=True)
         patch.setattr(ulysses, "gather_seq_scatter_heads", real_exchanges[0])
         patch.setattr(ulysses, "gather_heads_scatter_seq", real_exchanges[1])
         patch.setattr(
             attention, "get_device_runtime", lambda: _NoDeviceEvents()
         )
-        attention.patch_kda_forward(
-            _TrainableKDA, sp_group, 2, rank, activation_checkpointing=checkpointing
-        )
+        attention.patch_kda_forward(_TrainableKDA, sp_group, 2, rank)
+        if not recorded:
+            _install_plain_kda(patch, sp_group)
         torch.manual_seed(0)
         module = _make_trainable_kda(True, linear)
         torch.manual_seed(10 + rank)
@@ -1366,14 +1436,8 @@ def _run_kda_across_ranks(rank, init_file):
     )
     try:
         sp_group = dist.new_group(ranks=[0, 1])
-        staged = _gradients_across_real_exchanges(
-            rank, sp_group, ActivationCheckpointingConfig(enabled=False)
-        )
-        plain = _gradients_across_real_exchanges(
-            rank,
-            sp_group,
-            ActivationCheckpointingConfig(enabled=True, use_reentrant=False),
-        )
+        staged = _gradients_across_real_exchanges(rank, sp_group, recorded=True)
+        plain = _gradients_across_real_exchanges(rank, sp_group, recorded=False)
         _assert_same_gradients(staged, plain)
     finally:
         dist.destroy_process_group()
