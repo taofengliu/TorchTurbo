@@ -1,0 +1,31 @@
+tests/unit_tests/adapters/llamafactory_v0/test_patches.py
+  s_0c269a47d3415c::t_f73c08e4444215 137-179
+src/torchturbo/adapters/msswift/trainer.py
+  s_0c269a47d3415c::t_52641536a4ad27 70
+  s_0c269a47d3415c::t_322b30f35a5088 69
+  s_0c269a47d3415c::t_b137819611c708 84-87
+  s_0c269a47d3415c::t_bf8d0c9ee2eb99 21
+tests/unit_tests/adapters/msswift/test_config.py
+  s_0c269a47d3415c::t_820844924bbc60 572-596
+src/torchturbo/adapters/llamafactory_v0/patches.py
+  s_0c269a47d3415c::t_d170bef65f4b17 845-846
+  s_0c269a47d3415c::t_e71ee1e21a58c7 937-940
+  s_0c269a47d3415c::t_5f468d275fdfcd 15
+  s_0c269a47d3415c::t_7678e11de79e04 944
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "7d579d85efe51a060d3f8603896b4e75f82fec34",
+  "prompts": {},
+  "sessions": {
+    "s_0c269a47d3415c": {
+      "agent_id": {
+        "tool": "antcc",
+        "id": "8cc5716c-d429-49c7-aec4-22c1b5c5ac7f",
+        "model": "glink/Qwen4-Max-SPOT:glink_domestic"
+      },
+      "human_author": null
+    }
+  }
+}
