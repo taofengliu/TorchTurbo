@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.distributed as dist
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
+from torch.utils.checkpoint import GraphExecGroup
 
 from ..logging import get_logger
 from .backend_registry import get_available_backends, get_backend
@@ -1459,15 +1460,19 @@ class TorchTurboEngine:
         return float(dp_size)
 
     def _backward_loss(self, loss: torch.Tensor) -> None:
+        # One group for the whole backward lets more than one autograd call
+        # over the same checkpointed region, as the staged KDA backward
+        # makes, recompute the region at most once.
         try:
             from torchturbo.engine.backends.fsdp2.prefetch import (
                 fsdp2_backward_prefetch_manager,
             )
 
-            with fsdp2_backward_prefetch_manager:
+            with GraphExecGroup(), fsdp2_backward_prefetch_manager:
                 loss.backward()
         except ImportError:
-            loss.backward()
+            with GraphExecGroup():
+                loss.backward()
 
     @staticmethod
     def _sync_device() -> None:
