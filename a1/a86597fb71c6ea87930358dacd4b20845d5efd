@@ -1,0 +1,31 @@
+src/torchturbo/models/bailing_moe_v3_vl/model.py
+  s_86d791b753dfb0::t_988bca73ac5d3f 137
+src/torchturbo/engine/backends/base.py
+  s_86d791b753dfb0::t_f50f1294978f30 214
+src/torchturbo/models/bailing_hybrid/model.py
+  s_86d791b753dfb0::t_16b9389bb0fa79 1-3
+  s_86d791b753dfb0::t_d6aa1e2f909a99 58,74,77-82,87
+tests/unit_tests/models/bailing_hybrid/test_model.py
+  s_86d791b753dfb0::t_10708e3357720e 47-52,60,62-63
+tests/unit_tests/models/bailing_moe_v3_vl/test_model.py
+  s_86d791b753dfb0::t_5fc4762a54a4f8 835,843,1235,1248,1250
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "a1a86597fb71c6ea87930358dacd4b20845d5efd",
+  "prompts": {},
+  "sessions": {
+    "s_86d791b753dfb0": {
+      "agent_id": {
+        "tool": "antcc",
+        "id": "f3c1c099-6328-40a6-a250-00daa04ef2de",
+        "model": "glink/GLM-5.4-SPOT:glink_domestic"
+      },
+      "human_author": null
+    }
+  },
+  "trace_turns": {
+    "t_59eb4bcf1a6570": 4
+  }
+}
