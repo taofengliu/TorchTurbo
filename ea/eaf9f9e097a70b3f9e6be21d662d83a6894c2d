@@ -1,0 +1,33 @@
+tests/unit_tests/models/test_bailing_attention.py
+  s_0c269a47d3415c::t_b188acd2a895cc 1169-1220
+  s_0c269a47d3415c::t_0e840563fd9610 499-501
+  s_0c269a47d3415c::t_27ff9f3e1f5912 1532-1533,1535-1551,1553-1559
+  s_0c269a47d3415c::t_46aa37e7ba237a 971-1022
+  s_0c269a47d3415c::t_f2b715247e0246 1221-1222
+src/torchturbo/models/bailing_hybrid/attention.py
+  s_0c269a47d3415c::t_5967b7aa787eb9 662-671,678,680,687,693,696-700,709-710,713-715,720-724,729,731-734
+  s_0c269a47d3415c::t_29c362bf84cc6c 592-596,599,602-607,614
+  s_0c269a47d3415c::t_ea138436ea731f 531-537,542-545
+  s_0c269a47d3415c::t_0bca1b75d11cb9 498-500,505-510,513-514
+  s_0c269a47d3415c::t_df4fcb0fd99c7c 128-134
+  s_0c269a47d3415c::t_5074210f2dd08e 555-561
+  s_0c269a47d3415c::t_6ebc97004dab42 33,38-39,42-43,48-62,65
+  s_0c269a47d3415c::t_c2da0647472e90 628,637-640
+  s_0c269a47d3415c::t_21c7568af17caa 5
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "eaeaf9f9e097a70b3f9e6be21d662d83a6894c2d",
+  "prompts": {},
+  "sessions": {
+    "s_0c269a47d3415c": {
+      "agent_id": {
+        "tool": "antcc",
+        "id": "8cc5716c-d429-49c7-aec4-22c1b5c5ac7f",
+        "model": "glink/Qwen4-Max-SPOT:glink_domestic"
+      },
+      "human_author": null
+    }
+  }
+}
