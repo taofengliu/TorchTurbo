@@ -44,8 +44,12 @@ def test_on_materialized_rebuilds_meta_rotary_buffer():
     assert inv_freq.device.type == get_device_runtime().device.type
 
 
-def test_on_parallelized_passes_checkpoint_config_to_kda_patch():
-    checkpointing = object()
+def test_on_parallelized_needs_only_the_sp_info():
+    """The parallel context needs no key beyond ``sp``.
+
+    A backend or a caller that passes the sequence parallel info alone
+    installs the KDA forward, as it does for the forward overlap.
+    """
     sp_info = {"sp_group": None, "sp_size": 2, "sp_rank": 1}
     model = SimpleNamespace(
         config=SimpleNamespace(_attn_implementation="flash_attention_2"),
@@ -53,14 +57,10 @@ def test_on_parallelized_passes_checkpoint_config_to_kda_patch():
         patch_kda_forward=Mock(),
     )
 
-    TurboBailingMoeV3ForCausalLM.on_parallelized(
-        model,
-        {"sp": sp_info, "activation_checkpointing": checkpointing},
-    )
+    TurboBailingMoeV3ForCausalLM.on_parallelized(model, {"sp": sp_info})
 
-    model.patch_kda_forward.assert_called_once_with(
-        None, 2, 1, activation_checkpointing=checkpointing
-    )
+    model.patch_kda_forward.assert_called_once_with(None, 2, 1)
+    model.register_sp_attention_interface.assert_called_once_with(sp_info)
 
 
 @pytest.mark.parametrize("attn_implementation", ["flash_attention_2", "turbo_ulysses"])

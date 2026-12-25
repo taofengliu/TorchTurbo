@@ -1,3 +1,6 @@
+from typing import Any
+
+from torch.distributed import ProcessGroup
 from typing_extensions import override
 
 from transformers import AutoModelForCausalLM
@@ -52,7 +55,7 @@ class TurboBailingMoeV3ForCausalLM(TurboModel, BailingMoeV3ForCausalLM):
 
         return get_parallel_plan(**kwargs)
 
-    def on_parallelized(self, parallel_context):
+    def on_parallelized(self, parallel_context: dict[str, Any]) -> None:
         sp_info = parallel_context["sp"]
         sp_group = sp_info["sp_group"]
         sp_size = sp_info["sp_size"]
@@ -68,24 +71,20 @@ class TurboBailingMoeV3ForCausalLM(TurboModel, BailingMoeV3ForCausalLM):
         # MLA layers dispatch through the registered turbo_ulysses interface;
         # KDA layers rewrite their forward instead.
         self.register_sp_attention_interface(sp_info)
-        self.patch_kda_forward(
-            sp_group,
-            sp_size,
-            sp_rank,
-            activation_checkpointing=parallel_context["activation_checkpointing"],
-        )
+        self.patch_kda_forward(sp_group, sp_size, sp_rank)
 
     @classmethod
-    def patch_kda_forward(cls, sp_group, sp_size, sp_rank, activation_checkpointing=None):
+    def patch_kda_forward(
+        cls,
+        sp_group: ProcessGroup | None,
+        sp_size: int,
+        sp_rank: int,
+    ) -> None:
         from .attention import patch_kda_forward as install_kda_forward
         from .modeling_bailing_moe_v3 import BailingMoeV3KimiDeltaAttention
 
         install_kda_forward(
-            BailingMoeV3KimiDeltaAttention,
-            sp_group,
-            sp_size,
-            sp_rank,
-            activation_checkpointing=activation_checkpointing,
+            BailingMoeV3KimiDeltaAttention, sp_group, sp_size, sp_rank
         )
 
     @staticmethod

@@ -844,23 +844,6 @@ def _kda_layer(monkeypatch, no_kda_lora, log=None, adapter=False):
     return _make_trainable_kda(no_kda_lora, linear)
 
 
-def test_parallel_context_includes_activation_checkpointing():
-    from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
-    from torchturbo.engine.config import EngineConfig
-
-    config = EngineConfig()
-    backend = SimpleNamespace(
-        config=config,
-        get_dp_info=lambda: {"dp_rank": 0},
-        get_sp_info=lambda: {"sp_rank": 0},
-        get_ep_info=lambda: {"ep_rank": 0},
-    )
-
-    context = FSDP2Backend.get_parallel_context(backend)
-
-    assert context["activation_checkpointing"] is config.activation_checkpointing
-
-
 @pytest.mark.parametrize(
     "enabled,use_reentrant",
     [(True, False), (True, True), (False, False)],
