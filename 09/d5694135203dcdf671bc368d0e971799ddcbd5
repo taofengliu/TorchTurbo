@@ -1,0 +1,24 @@
+tests/unit_tests/engine/test_core.py
+  s_0c269a47d3415c::t_1d6a6710710488 1580-1582,1584-1589,1602,1605-1611,1613-1616,1620-1621,1623-1633
+  s_0c269a47d3415c::t_fbb378fcff97b3 1603-1604,1612,1617-1619,1622
+  s_0c269a47d3415c::t_175a6a4c8b853f 1583,1590-1601
+src/torchturbo/engine/core.py
+  s_0c269a47d3415c::t_e69c363522f24b 10
+  s_0c269a47d3415c::t_fc8001c8477b2d 1467-1468,1474-1477
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "09d5694135203dcdf671bc368d0e971799ddcbd5",
+  "prompts": {},
+  "sessions": {
+    "s_0c269a47d3415c": {
+      "agent_id": {
+        "tool": "antcc",
+        "id": "8cc5716c-d429-49c7-aec4-22c1b5c5ac7f",
+        "model": "glink/Qwen4-Max-SPOT:glink_domestic"
+      },
+      "human_author": null
+    }
+  }
+}
