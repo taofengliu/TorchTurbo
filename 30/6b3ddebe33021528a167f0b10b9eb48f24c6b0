@@ -1,0 +1,113 @@
+src/torchturbo/models/bailing_moe_v3_vl/model.py
+  s_5d0567bbe52df6::t_58bed8994a46c5 142-144
+src/torchturbo/adapters/llamafactory_v0/patches.py
+  s_5d0567bbe52df6::t_f1ff6e8a996f76 844-845
+  s_5d0567bbe52df6::t_afe10ca0b63378 936,940
+tests/unit_tests/models/bailing_hybrid/test_model.py
+  s_5d0567bbe52df6::t_a576c0769cc752 64-65
+  s_5d0567bbe52df6::t_e0e2ee273360b7 68-79
+  s_5d0567bbe52df6::t_dc338d287607ac 66-67
+tests/unit_tests/models/bailing_moe_v3_vl/test_model.py
+  s_5d0567bbe52df6::t_b6785bb3940d2b 844
+  s_5d0567bbe52df6::t_6b7f7cea43eb2e 1252-1253
+src/torchturbo/adapters/msswift/trainer.py
+  s_5d0567bbe52df6::t_faaaab1c3b5353 97
+  s_5d0567bbe52df6::t_9b4de4d7424882 82-83
+  s_5d0567bbe52df6::t_5f913b26460f62 68-70
+src/torchturbo/models/base.py
+  s_5d0567bbe52df6::t_370494e2fa8ef0 34-35
+  s_5d0567bbe52df6::t_011c2c6292cd65 28-33
+src/torchturbo/models/bailing_hybrid/model.py
+  s_5d0567bbe52df6::t_b1809db495a1b2 75-77
+src/torchturbo/engine/core.py
+  s_5d0567bbe52df6::t_e1cea90ae5359c 1463-1470
+tests/unit_tests/engine/test_core.py
+  s_5d0567bbe52df6::t_c2cef9f209136d 1588-1591,1593-1594,1596-1599,1601,1603,1610-1611,1613,1615-1617,1619-1620,1622-1651
+  s_5d0567bbe52df6::t_f19b92b7c45bfd 97-99
+  s_5d0567bbe52df6::t_ccf3f15237b049 970-971
+tests/unit_tests/adapters/llamafactory_v0/test_patches.py
+  s_5d0567bbe52df6::t_f017895bd7916b 137-138,160,164,168,171-172
+tests/unit_tests/adapters/msswift/test_config.py
+  s_5d0567bbe52df6::t_7cb9d760b2e8a6 572-573,583,585-592
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "306b3ddebe33021528a167f0b10b9eb48f24c6b0",
+  "prompts": {},
+  "sessions": {
+    "s_5d0567bbe52df6": {
+      "agent_id": {
+        "tool": "antcc",
+        "id": "23ed4ed1-1426-4070-a221-118d69f9bc5e",
+        "model": "glink/Qwen4-Max-SPOT:glink_domestic"
+      },
+      "human_author": "liutaofeng.ltf <liutaofeng.ltf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_011c2c6292cd65": 3,
+    "t_058c4ec4d13c22": 2,
+    "t_064fc3ca4ac82a": 3,
+    "t_0f9f2bf25116e2": 3,
+    "t_139e7c661d6e85": 2,
+    "t_15e040fd28f76d": 2,
+    "t_1e2cca037d3883": 2,
+    "t_22376a6a8f12ae": 2,
+    "t_24328a307901dc": 2,
+    "t_25be29e97f9a23": 2,
+    "t_2821b7504b6cc5": 2,
+    "t_29576875ea79b3": 2,
+    "t_2f9b28754024e3": 2,
+    "t_370494e2fa8ef0": 2,
+    "t_43e9b1553ff192": 2,
+    "t_4bb4868d8a7b4b": 2,
+    "t_4fe0f86ed02bb3": 2,
+    "t_576c5141fac7ee": 2,
+    "t_58bed8994a46c5": 2,
+    "t_5c1bc0326f2ddb": 2,
+    "t_5cc091c822eb5d": 2,
+    "t_5d8e48d8cce6df": 2,
+    "t_5f913b26460f62": 2,
+    "t_6b7f7cea43eb2e": 2,
+    "t_6e4b6af74f09cd": 3,
+    "t_6e7fba23a72ac6": 2,
+    "t_6fcf97f054a9a9": 2,
+    "t_7517d815991f62": 2,
+    "t_78890164d653ce": 2,
+    "t_7b204f90bf66c9": 2,
+    "t_7cb9d760b2e8a6": 2,
+    "t_87ff3d49842ca1": 2,
+    "t_96228c47d78702": 2,
+    "t_998c03747908f7": 2,
+    "t_9b4de4d7424882": 2,
+    "t_9b63123859c446": 3,
+    "t_9b8bfed9a7e2ed": 2,
+    "t_9e21f03aea4f4f": 13,
+    "t_a096c1da78055f": 3,
+    "t_a33efe9861f13a": 2,
+    "t_a576c0769cc752": 2,
+    "t_afe10ca0b63378": 2,
+    "t_b1809db495a1b2": 2,
+    "t_b6785bb3940d2b": 2,
+    "t_b875399138e334": 2,
+    "t_c2cef9f209136d": 2,
+    "t_c3b18d8529fa02": 2,
+    "t_c670a2f33c2736": 2,
+    "t_caf610528936f1": 2,
+    "t_ccf3f15237b049": 2,
+    "t_cd05759d8b1a1c": 2,
+    "t_d5a580af67d1c6": 2,
+    "t_d95f0b4811be5d": 2,
+    "t_df167d254f1e3d": 2,
+    "t_e0e2ee273360b7": 3,
+    "t_e1cea90ae5359c": 2,
+    "t_e1e74279dbfbb8": 2,
+    "t_e56a3100b728f6": 2,
+    "t_ed85e775a441b3": 2,
+    "t_f017895bd7916b": 2,
+    "t_f19b92b7c45bfd": 2,
+    "t_f1ff6e8a996f76": 2,
+    "t_faaaab1c3b5353": 2
+  }
+}
