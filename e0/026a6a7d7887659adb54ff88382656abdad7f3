@@ -1,0 +1,45 @@
+src/torchturbo/models/bailing_hybrid/attention.py
+  s_118c88f99b1a48::t_ad251cdc6a979c 476
+  s_118c88f99b1a48::t_d83e84aa85c478 403-405
+  s_118c88f99b1a48::t_47f225d31971d0 554-558
+  s_118c88f99b1a48::t_fa9b540bd387ae 492
+  s_118c88f99b1a48::t_b131df179794c8 305-352
+  s_118c88f99b1a48::t_f806423d0912b2 521-523
+  s_118c88f99b1a48::t_d4f6c5bdfadff7 505
+  s_118c88f99b1a48::t_9e1fcc7cb60978 371-375
+  s_118c88f99b1a48::t_357314936af562 567
+  s_118c88f99b1a48::t_beb2b76edde9e6 595-602
+tests/unit_tests/models/test_bailing_attention.py
+  s_118c88f99b1a48::t_b49ff714c450ce 804-809
+  s_118c88f99b1a48::t_e9c44bede5951f 2403-2457
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "e0026a6a7d7887659adb54ff88382656abdad7f3",
+  "prompts": {},
+  "sessions": {
+    "s_118c88f99b1a48": {
+      "agent_id": {
+        "tool": "antcc",
+        "id": "85a9b57b-5d34-4cb0-aed7-e0ed10894f01",
+        "model": "glink/Qwen4-Max-SPOT:glink_domestic"
+      },
+      "human_author": "liutaofeng.ltf <liutaofeng.ltf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_357314936af562": 5,
+    "t_47f225d31971d0": 5,
+    "t_9e1fcc7cb60978": 5,
+    "t_ad251cdc6a979c": 5,
+    "t_b131df179794c8": 5,
+    "t_b49ff714c450ce": 5,
+    "t_beb2b76edde9e6": 5,
+    "t_d4f6c5bdfadff7": 5,
+    "t_d83e84aa85c478": 5,
+    "t_e9c44bede5951f": 5,
+    "t_f806423d0912b2": 5,
+    "t_fa9b540bd387ae": 5
+  }
+}
