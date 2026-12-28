@@ -1,0 +1,46 @@
+tests/unit_tests/engine/test_core.py
+  s_a334971448917a::t_d5c2f0cad7cd7e 1583-1584,1586-1587,1590-1593,1597-1599,1612
+  s_a334971448917a::t_85cf33c54cabeb 1659-1660
+  s_a334971448917a::t_2a2705e513e4b0 1627
+tests/unit_tests/models/bailing_moe_v3_vl/test_model.py
+  s_a334971448917a::t_270199e6869bbf 855,858-859,864,866-868,875
+src/torchturbo/models/bailing_hybrid/attention.py
+  s_a334971448917a::t_21cd3fcccd1951 691-694
+  s_a334971448917a::t_e268e4e0886a17 273
+  s_a334971448917a::t_f4a95918efee71 903-906,910
+  s_a334971448917a::t_1066661956c9d4 355
+  s_a334971448917a::t_59b070dd8af69b 313
+  s_a334971448917a::t_b1c5845a9a0448 781
+  s_a334971448917a::t_5f8807a7c29c1b 776-779
+  s_a334971448917a::t_db3882e02a9f25 227-234,241
+  s_a334971448917a::t_5cc0f8db6610a4 498-518
+  s_a334971448917a::t_4fdf3d596bdee4 852,854-859
+  s_a334971448917a::t_7aa5eb4537639f 1038-1067
+tests/unit_tests/models/test_bailing_attention.py
+  s_a334971448917a::t_4fc90ae10d4e8f 1027-1082
+  s_a334971448917a::t_f581455f379c67 2089-2119
+src/torchturbo/engine/core.py
+  s_a334971448917a::t_f05cf0c93b99ca 1463,1465,1467,1470-1473,1478-1482
+tests/unit_tests/models/bailing_hybrid/test_model.py
+  s_a334971448917a::t_5ab33e877635e5 67-71,81,85,88-89,100
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "d1a73d99a78856cf5b6ed08105c3d85b05d99758",
+  "prompts": {},
+  "sessions": {
+    "s_a334971448917a": {
+      "agent_id": {
+        "tool": "antcc",
+        "id": "5ea6c523-c0a9-4540-83df-e3554283837b",
+        "model": "glink/Qwen4-Max-SPOT:glink_domestic"
+      },
+      "human_author": "liutaofeng.ltf <liutaofeng.ltf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_02b2c971bbe97f": 5,
+    "t_70f2c3248f31c7": 4
+  }
+}
