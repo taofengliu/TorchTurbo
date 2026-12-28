@@ -1,0 +1,37 @@
+tests/unit_tests/models/test_bailing_attention.py
+  s_118c88f99b1a48::t_8c69bad9f8bfb9 3,5,11,21-25,1733-2396
+src/torchturbo/models/bailing_hybrid/attention.py
+  s_118c88f99b1a48::t_100c0654df698f 833,840,861,877,908,918
+  s_118c88f99b1a48::t_621c6cdb693874 3-4,13
+  s_118c88f99b1a48::t_06eff3e3d2ae1f 621-629
+  s_118c88f99b1a48::t_9cfa01b955607e 736-738,741-768
+  s_118c88f99b1a48::t_1ae8278a3fcca4 795-832,834-839,841-860,862-868,870-876,878-889,891-907,909-917,919-922
+  s_118c88f99b1a48::t_2950aed7206929 648-663,669-671
+  s_118c88f99b1a48::t_90ed19ca9d532a 562-602
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "84a3146cfd8d2db7e718c01a9c83497d12e8bc37",
+  "prompts": {},
+  "sessions": {
+    "s_118c88f99b1a48": {
+      "agent_id": {
+        "tool": "antcc",
+        "id": "85a9b57b-5d34-4cb0-aed7-e0ed10894f01",
+        "model": "glink/Qwen4-Max-SPOT:glink_domestic"
+      },
+      "human_author": "liutaofeng.ltf <liutaofeng.ltf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_06eff3e3d2ae1f": 5,
+    "t_100c0654df698f": 5,
+    "t_1ae8278a3fcca4": 5,
+    "t_2950aed7206929": 5,
+    "t_621c6cdb693874": 5,
+    "t_8c69bad9f8bfb9": 5,
+    "t_90ed19ca9d532a": 5,
+    "t_9cfa01b955607e": 5
+  }
+}
