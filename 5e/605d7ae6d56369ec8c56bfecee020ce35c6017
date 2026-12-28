@@ -1,0 +1,24 @@
+tests/unit_tests/models/test_bailing_attention.py
+  s_118c88f99b1a48::t_4abde47e0252b4 1572-1573,2278-2423
+src/torchturbo/models/bailing_hybrid/attention.py
+  s_118c88f99b1a48::t_4abde47e0252b4 3,141,150-151,161-166,237-253,259-261,271,274,290,293,391-396,545-548,704-717,791-800,802-806,808-839,937-944,957-961,963-966
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "5e605d7ae6d56369ec8c56bfecee020ce35c6017",
+  "prompts": {},
+  "sessions": {
+    "s_118c88f99b1a48": {
+      "agent_id": {
+        "tool": "antcc",
+        "id": "85a9b57b-5d34-4cb0-aed7-e0ed10894f01",
+        "model": "glink/Qwen4-Max-SPOT:glink_domestic"
+      },
+      "human_author": "liutaofeng.ltf <liutaofeng.ltf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_4abde47e0252b4": 5
+  }
+}
