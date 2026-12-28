@@ -1,0 +1,38 @@
+src/torchturbo/models/bailing_moe_v3_vl/model.py
+  s_118c88f99b1a48::t_2b61daae34c026 143-149
+tests/unit_tests/models/bailing_hybrid/test_model.py
+  s_118c88f99b1a48::t_21cc5c70bd1ecb 56,87-98
+  s_118c88f99b1a48::t_eca26549c1252f 53-55,62,99
+  s_118c88f99b1a48::t_d7b5ea2bbe7ce7 100-102
+  s_cab755a450b4cb::t_f7cd9cb9438f42 103-105
+tests/unit_tests/models/bailing_moe_v3_vl/test_model.py
+  s_118c88f99b1a48::t_ccc35e053f20f6 855-872
+  s_118c88f99b1a48::t_4b22ade79539e8 816
+  s_118c88f99b1a48::t_918c581a2ddce2 873-874
+src/torchturbo/models/bailing_hybrid/model.py
+  s_118c88f99b1a48::t_217f4e6c2f9965 76-84
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "edd68ae128b8512aad9c357019ac2f06dff893cb",
+  "prompts": {},
+  "sessions": {
+    "s_118c88f99b1a48": {
+      "agent_id": {
+        "tool": "antcc",
+        "id": "85a9b57b-5d34-4cb0-aed7-e0ed10894f01",
+        "model": "glink/Qwen4-Max-SPOT:glink_domestic"
+      },
+      "human_author": "liutaofeng.ltf <liutaofeng.ltf@antgroup.com>"
+    },
+    "s_cab755a450b4cb": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_cab755a450b4cb",
+        "model": "unknown"
+      },
+      "human_author": "liutaofeng.ltf <liutaofeng.ltf@antgroup.com>"
+    }
+  }
+}
