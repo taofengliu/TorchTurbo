@@ -1,0 +1,26 @@
+tests/unit_tests/engine/backends/fsdp2/test_recompute_context.py
+  s_118c88f99b1a48::t_773ddc42b38843 18,22-23
+  s_118c88f99b1a48::t_d02efa1082db00 1-17,19-21,24-64
+src/torchturbo/engine/backends/fsdp2/backend.py
+  s_118c88f99b1a48::t_5d04d1fc8d3b0b 95-111,113,115-127
+  s_118c88f99b1a48::t_35e3e641a15591 112,114
+  s_118c88f99b1a48::t_ba05fb34bf42eb 4-5
+  s_118c88f99b1a48::t_359867d03cb7f0 959-962
+  s_118c88f99b1a48::t_3303bf94a47fc9 963
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "79b4b42ffb7f4e3274916157f48ae3f9b7ac6041",
+  "prompts": {},
+  "sessions": {
+    "s_118c88f99b1a48": {
+      "agent_id": {
+        "tool": "antcc",
+        "id": "85a9b57b-5d34-4cb0-aed7-e0ed10894f01",
+        "model": "glink/Qwen4-Max-SPOT:glink_domestic"
+      },
+      "human_author": "liutaofeng.ltf <liutaofeng.ltf@antgroup.com>"
+    }
+  }
+}
