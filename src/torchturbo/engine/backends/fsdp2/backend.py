@@ -1,7 +1,8 @@
 """FSDP2 distributed backend — ``torch.distributed.fsdp.fully_shard``."""
 
 import functools
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from types import MappingProxyType, MethodType
 from typing import Any, Optional
@@ -89,6 +90,39 @@ class _FSDPUnit:
 class _ResolvedFSDPPlan:
     modules: Mapping[str, FSDPPlanSpec]
     parameters: Mapping[str, FSDPPlanSpec]
+
+
+class _ReentrantRecomputeContext:
+    """A recompute context that a checkpoint frame can enter repeatedly.
+
+    torch builds the recompute context once per checkpointed forward and
+    re-enters the same object on every recomputation of that frame. A
+    ``@contextmanager`` result is single-use: its second ``__enter__``
+    raises AttributeError. This wrapper calls the factory again on each
+    entry instead, so a region that recomputes more than once (a staged
+    backward without a shared group, or a retain_graph replay) keeps
+    working.
+
+    The per-entry stack unwinds same-thread nested entries in LIFO order.
+    Concurrent entries from different threads are not supported; the
+    engine runs one backward at a time and a region recomputes serially on
+    its device autograd thread.
+    """
+
+    def __init__(self, factory: Callable[[], AbstractContextManager]) -> None:
+        self._factory = factory
+        self._entered: list[AbstractContextManager] = []
+
+    def __enter__(self) -> Any:
+        context = self._factory()
+        # Append only after a successful enter: a failed __enter__ never
+        # runs __exit__, so an entry pushed earlier would leak.
+        result = context.__enter__()
+        self._entered.append(context)
+        return result
+
+    def __exit__(self, *exc: Any) -> bool | None:
+        return self._entered.pop().__exit__(*exc)
 
 
 def _confidence_entropy_sum(logits: torch.Tensor, labels: torch.Tensor,
@@ -922,7 +956,11 @@ class FSDP2Backend(BaseBackend):
                         (moe, replace(inputs, accumulate_tokens_per_expert=False))
                         for moe, inputs in moe_runtime_inputs
                     )
-                    return nullcontext(), recompute_context(module, False, replay_inputs)
+                    # The generator-based context is single-use; the frame
+                    # re-enters it on every recomputation, so wrap a factory.
+                    return nullcontext(), _ReentrantRecomputeContext(
+                        lambda: recompute_context(module, False, replay_inputs)
+                    )
 
                 if not use_reentrant:
                     return checkpoint(

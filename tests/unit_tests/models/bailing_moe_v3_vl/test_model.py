@@ -805,7 +805,8 @@ def test_chunked_loss_uses_main_and_mtp_hidden_states():
     assert model.lm_head is head
 
 
-def test_sp_slices_after_media_fusion_and_global_mtp_shift(monkeypatch):
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_sp_slices_after_media_fusion_and_global_mtp_shift(monkeypatch, hybrid):
     import torchturbo.models.bailing_moe_v3_vl.model as wrapper
     import torchturbo.models.modules.attention.ulysses.ulysses as ulysses
     from torchturbo.models.bailing_moe_v3_vl.modeling_bailing_moe_v3_vl import (
@@ -813,7 +814,7 @@ def test_sp_slices_after_media_fusion_and_global_mtp_shift(monkeypatch):
         MoeV3ModelOutputWithPast,
     )
 
-    model = make_model(mtp=1)
+    model = make_model(hybrid=hybrid, mtp=1)
     ids = torch.tensor([[2, 62, 60, 63, 3, 4]])
     pixels = torch.randn(4, 24)
     grid = torch.tensor([[1, 2, 2]])
@@ -849,6 +850,30 @@ def test_sp_slices_after_media_fusion_and_global_mtp_shift(monkeypatch):
     assert captured["text_position_ids"].tolist() == [[0, 1, 2]]
     assert captured["mtp_shifted_input_ids"][0].tolist() == [[62, 60, 63]]
     torch.testing.assert_close(captured["inputs_embeds"][0, 2:3], expected_image)
+
+
+def test_on_parallelized_all_mla_keeps_plain_backward(monkeypatch):
+    """A text tower without KDA layers still installs the forward under SP.
+
+    ``layer_group_size=1`` makes every decoder layer MLA; the staged
+    backward never runs (the loss graph has no staged KDA node), so the
+    engine keeps a plain backward.
+    """
+    import torchturbo.models.bailing_moe_v3_vl.model as wrapper
+
+    model = make_model(mtp=0)
+    patched = []
+    monkeypatch.setattr(model, "register_sp_attention_interface", lambda *args: None)
+    monkeypatch.setattr(
+        wrapper, "patch_kda_forward", lambda *args: patched.append(args)
+    )
+    monkeypatch.setattr(wrapper, "patch_rms_norm", lambda *args: None)
+    model.config.text_config._attn_implementation = "flash_attention_2"
+    sp_info = {"sp_group": None, "sp_size": 2, "sp_rank": 0}
+
+    model.on_parallelized({"sp": sp_info})
+
+    assert patched == [(wrapper.BailingMoeV3KimiDeltaAttention, None, 2, 0)]
 
 
 def test_expert_converter_and_layer_limits(tmp_path, monkeypatch):

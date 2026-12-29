@@ -44,6 +44,29 @@ def test_on_materialized_rebuilds_meta_rotary_buffer():
     assert inv_freq.device.type == get_device_runtime().device.type
 
 
+@pytest.mark.parametrize("sp_size,sp_rank", [(2, 1), (1, 0)])
+def test_on_parallelized_installs_from_sp_info(sp_size, sp_rank):
+    """on_parallelized needs only the ``sp`` info and installs the KDA forward.
+
+    A backend or caller passing the sequence parallel info alone installs the
+    forward, at SP>1 (the staged backward activates at runtime for a batch of
+    one) and at SP=1 (identity exchanges keep a plain backward). The install
+    is independent of the layer layout: an all-MLA tower installs the same way
+    (covered with a real model by the VL namesake).
+    """
+    sp_info = {"sp_group": None, "sp_size": sp_size, "sp_rank": sp_rank}
+    model = SimpleNamespace(
+        config=SimpleNamespace(_attn_implementation="flash_attention_2"),
+        register_sp_attention_interface=Mock(),
+        patch_kda_forward=Mock(),
+    )
+
+    TurboBailingMoeV3ForCausalLM.on_parallelized(model, {"sp": sp_info})
+
+    model.patch_kda_forward.assert_called_once_with(None, sp_size, sp_rank)
+    model.register_sp_attention_interface.assert_called_once_with(sp_info)
+
+
 @pytest.mark.parametrize("attn_implementation", ["flash_attention_2", "turbo_ulysses"])
 def test_mla_forward_pads_v_and_slices_output_under_fa_kernels(
     monkeypatch, attn_implementation
