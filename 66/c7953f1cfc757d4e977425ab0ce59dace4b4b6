@@ -1,0 +1,96 @@
+tests/unit_tests/models/test_bailing_attention.py
+  s_66593e1209520e::t_d0fa97e69eddb6 979-982,1001,1003-1006,1010-1012,1014-1015,1021-1022,1025,1028-1032,1038,1044-1045
+  s_66593e1209520e::t_e50b243048a8b7 2397
+  s_66593e1209520e::t_286e851548b6ec 2002,2025
+  s_66593e1209520e::t_e42d9203b856fe 2538
+  s_66593e1209520e::t_52af3b78bac663 1919,1928,1937,1941
+  s_66593e1209520e::t_ae44f8b0eb6789 804
+  s_66593e1209520e::t_52f337f544fbb4 2488,2505-2511
+  s_66593e1209520e::t_9a1e1e8440b00c 2421,2426,2437,2440,2447
+  s_66593e1209520e::t_671610f8c7e66f 2563
+  s_66593e1209520e::t_3c2f9be29ca8b1 918,921,923-925
+  s_66593e1209520e::t_6733ed05773ab3 2168
+  s_66593e1209520e::t_b60dc8288a3702 883-885
+  s_66593e1209520e::t_ddc0ab6efafff5 1972-1974,1976-1981,1986-1988,1999
+  s_66593e1209520e::t_90ccc92657b9be 2042
+  s_66593e1209520e::t_b29d8bad8ee586 1960
+  s_66593e1209520e::t_621b37b0bde76e 1008-1009
+  s_66593e1209520e::t_be88af30a3249d 951,954,958-962
+  s_66593e1209520e::t_f2467e4d2ce3a8 2212-2213,2215-2217,2229-2230
+src/torchturbo/models/bailing_hybrid/attention.py
+  s_66593e1209520e::t_4ca60a2772dbed 889-891
+  s_66593e1209520e::t_cd0f908e12ccd5 892
+  s_66593e1209520e::t_fa50dec731c66a 723-729
+  s_66593e1209520e::t_d2bb978a6021ed 635-636
+  s_66593e1209520e::t_15a4e4f987c128 731
+  s_66593e1209520e::t_917b59ddca2faa 691-694
+  s_66593e1209520e::t_f13189d4b378a7 714-720
+src/torchturbo/engine/core.py
+  s_66593e1209520e::t_048b87d9d52e5c 1332,1461-1465,1467,1469
+src/torchturbo/adapters/msswift/trainer.py
+  s_66593e1209520e::t_048b87d9d52e5c 68-69,81-82,96
+src/torchturbo/adapters/llamafactory_v0/patches.py
+  s_66593e1209520e::t_048b87d9d52e5c 844,935,939
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "66c7953f1cfc757d4e977425ab0ce59dace4b4b6",
+  "prompts": {},
+  "sessions": {
+    "s_66593e1209520e": {
+      "agent_id": {
+        "tool": "antcc",
+        "id": "e37bdeeb-37a8-4d23-9301-5c5fdc56baeb",
+        "model": "glink/GLM-5.4-SPOT:glink_domestic"
+      },
+      "human_author": "liutaofeng.ltf <liutaofeng.ltf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_048b87d9d52e5c": 23,
+    "t_0c2d82f818807c": 21,
+    "t_15a4e4f987c128": 23,
+    "t_1da1f50d208953": 29,
+    "t_264bd513e0329a": 29,
+    "t_271a0c968ca513": 6,
+    "t_286e851548b6ec": 23,
+    "t_3b2d17e1541463": 23,
+    "t_3c2f9be29ca8b1": 23,
+    "t_4ca60a2772dbed": 29,
+    "t_4d3714716d5038": 21,
+    "t_52af3b78bac663": 23,
+    "t_52f337f544fbb4": 23,
+    "t_621b37b0bde76e": 22,
+    "t_671610f8c7e66f": 23,
+    "t_6733ed05773ab3": 23,
+    "t_7a8838d7d2df97": 21,
+    "t_7ee88548881047": 23,
+    "t_8c9205d4c5e482": 23,
+    "t_90ccc92657b9be": 23,
+    "t_917b59ddca2faa": 23,
+    "t_9a1e1e8440b00c": 23,
+    "t_a9cd4173e0f913": 23,
+    "t_ae44f8b0eb6789": 23,
+    "t_b29d8bad8ee586": 23,
+    "t_b2c74b7b9319ba": 23,
+    "t_b60dc8288a3702": 23,
+    "t_be88af30a3249d": 22,
+    "t_c66c5f253f9c57": 23,
+    "t_ccd300f5ca6b14": 23,
+    "t_cd0f908e12ccd5": 22,
+    "t_d0fa97e69eddb6": 22,
+    "t_d2bb978a6021ed": 23,
+    "t_d6a5bfb30cc8fc": 21,
+    "t_dc4617108f27cd": 21,
+    "t_ddc0ab6efafff5": 23,
+    "t_e0882aa3e2a271": 21,
+    "t_e28d08dac249fa": 29,
+    "t_e42d9203b856fe": 23,
+    "t_e50b243048a8b7": 23,
+    "t_ebffc52bf7c16b": 21,
+    "t_f13189d4b378a7": 23,
+    "t_f2467e4d2ce3a8": 23,
+    "t_fa50dec731c66a": 29
+  }
+}
